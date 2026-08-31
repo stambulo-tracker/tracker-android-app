@@ -8,14 +8,19 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.stambulo.tracker.model.TrackingMode
 import com.stambulo.tracker.service.TrackerService
 import com.stambulo.tracker.ui.theme.TrackerTheme
 
@@ -33,7 +38,7 @@ class MainActivity : ComponentActivity() {
                 permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
 
             if (fineLocationGranted || coarseLocationGranted) {
-                startTrackerService()
+                startTrackerService(TrackingMode.IDLE)
             }
         }
 
@@ -43,11 +48,23 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             TrackerTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    Greeting(
-                        name = "Android",
-                        modifier = Modifier.padding(innerPadding)
-                    )
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Button(onClick = { startTrackerService(TrackingMode.COARSE) }
+                    ) { Text("COARSE") }
+
+                    Button(onClick = { startTrackerService(TrackingMode.MEDIUM) }
+                    ) { Text("MEDIUM") }
+
+                    Button(onClick = { startTrackerService(TrackingMode.PRECISE) }
+                    ) { Text("PRECISE") }
+
+                    Button(onClick = { startTrackerService(TrackingMode.IDLE) }
+                    ) { Text("IDLE") }
                 }
             }
         }
@@ -68,7 +85,7 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
 
         if (fineLocationGranted || coarseLocationGranted) {
-            startTrackerService()
+            startTrackerService(TrackingMode.IDLE)
         } else {
             locationPermissionLauncher.launch(
                 arrayOf(
@@ -79,8 +96,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startTrackerService() {
-        val intent = Intent(this, TrackerService::class.java)
+    private fun startTrackerService(mode: TrackingMode) {
+        val intent = Intent(this, TrackerService::class.java).apply {
+            putExtra(
+                TrackerService.EXTRA_TRACKING_MODE,
+                mode.name
+            )
+        }
+
         startForegroundService(intent)
     }
 }
