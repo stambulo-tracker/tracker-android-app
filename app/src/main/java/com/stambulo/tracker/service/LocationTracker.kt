@@ -45,7 +45,7 @@ class LocationTracker(
 
     @SuppressLint("MissingPermission")
     fun start(mode: TrackingMode) {
-        val intervalMillis = intervalFor(mode) ?: return
+        val intervalMillis = trackingIntervalFor(mode) ?: return
         val request = LocationRequest.Builder(
             Priority.PRIORITY_HIGH_ACCURACY,
             intervalMillis
@@ -63,15 +63,6 @@ class LocationTracker(
     fun stop() {
         fusedLocationClient.removeLocationUpdates(locationCallback)
         Log.d(TAG, "Location updates stopped")
-    }
-
-    private fun intervalFor(mode: TrackingMode): Long? {
-        return when (mode) {
-            TrackingMode.IDLE -> null
-            TrackingMode.COARSE -> 10 * 60 * 1000L
-            TrackingMode.MEDIUM -> 5 * 60 * 1000L
-            TrackingMode.PRECISE -> 60 * 1000L
-        }
     }
 
     private companion object {

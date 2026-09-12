@@ -22,11 +22,7 @@ class DeviceInfoProvider(
         val level = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
         val scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
 
-        if (level < 0 || scale <= 0) {
-            return null
-        }
-
-        return level * 100 / scale
+        return calculateBatteryLevel(level, scale)
     }
 
     fun getAppVersion(): String {
@@ -34,5 +30,15 @@ class DeviceInfoProvider(
             .getPackageInfo(context.packageName, 0)
             .versionName
             ?: "unknown"
+    }
+
+    internal companion object {
+        fun calculateBatteryLevel(level: Int, scale: Int): Int? {
+            if (level < 0 || scale <= 0) {
+                return null
+            }
+
+            return level * 100 / scale
+        }
     }
 }

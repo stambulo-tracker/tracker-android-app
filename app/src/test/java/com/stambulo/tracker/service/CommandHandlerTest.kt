@@ -32,4 +32,19 @@ class CommandHandlerTest {
     fun `returns null for unknown command`() {
         assertNull(commandHandler.mapTrackingMode("UNKNOWN"))
     }
+
+    @Test
+    fun `returns null for empty command`() {
+        assertNull(commandHandler.mapTrackingMode(""))
+    }
+
+    @Test
+    fun `returns null for lowercase command`() {
+        assertNull(commandHandler.mapTrackingMode("coarse"))
+    }
+
+    @Test
+    fun `returns null for command with surrounding spaces`() {
+        assertNull(commandHandler.mapTrackingMode(" COARSE "))
+    }
 }

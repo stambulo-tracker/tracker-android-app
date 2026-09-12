@@ -42,6 +42,18 @@ class TrackerService : Service() {
         }
     }
     private val commandHandler = CommandHandler()
+    private val commandProcessor by lazy {
+        ServerCommandProcessor(
+            commandHandler = commandHandler,
+            applyTrackingMode = { command, mode ->
+                setTrackingMode(mode)
+                Log.d(TAG, "Server command applied: ${command.type} -> $mode")
+            },
+            acknowledgeCommand = { commandId ->
+                TrackerApi.acknowledgeCommand(commandId, success = true)
+            }
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -164,20 +176,10 @@ class TrackerService : Service() {
     }
 
     private suspend fun applyServerCommand(command: TrackerCommand) {
-        val mode = commandHandler.mapTrackingMode(command.type)
-
-        if (mode == null) {
+        if (!commandProcessor.process(command)) {
             Log.e(TAG, "Unknown server command type: ${command.type}")
             return
         }
-
-        setTrackingMode(mode)
-        Log.d(TAG, "Server command applied: ${command.type} -> $mode")
-
-        TrackerApi.acknowledgeCommand(
-            commandId = command.id,
-            success = true
-        )
 
         Log.d(TAG, "Command acknowledged: id=${command.id}")
     }

@@ -4,14 +4,14 @@ import android.util.Log
 import com.stambulo.tracker.data.local.PendingLocationDao
 import com.stambulo.tracker.data.local.PendingLocationEntity
 import com.stambulo.tracker.model.LocationPoint
-import com.stambulo.tracker.network.TrackerApi
 
-class LocationRepository(
-    private val pendingLocationDao: PendingLocationDao
+internal class LocationRepository(
+    private val pendingLocationDao: PendingLocationDao,
+    private val locationDeliveryApi: LocationDeliveryApi = TrackerLocationDeliveryApi
 ) {
     suspend fun deliver(point: LocationPoint) {
         try {
-            TrackerApi.sendLocation(point)
+            locationDeliveryApi.sendLocation(point)
             Log.d(TAG, "Location sent: $point")
             flushPendingLocations()
         } catch (e: Exception) {
@@ -50,7 +50,7 @@ class LocationRepository(
             )
 
             try {
-                TrackerApi.sendLocation(point)
+                locationDeliveryApi.sendLocation(point)
                 pendingLocationDao.delete(location)
                 Log.d(TAG, "Pending location sent and deleted: id=${location.id}")
             } catch (e: Exception) {
