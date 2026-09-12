@@ -19,7 +19,10 @@ import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.stambulo.tracker.R
+import com.stambulo.tracker.data.local.PendingLocationEntity
+import com.stambulo.tracker.data.local.TrackerDatabase
 import com.stambulo.tracker.device.DeviceIdProvider
+import com.stambulo.tracker.model.LocationPoint
 import com.stambulo.tracker.model.TrackerCommand
 import com.stambulo.tracker.model.TrackerHeartbeat
 import com.stambulo.tracker.model.TrackingMode
@@ -43,6 +46,10 @@ class TrackerService : Service() {
         LocationServices.getFusedLocationProviderClient(this)
     }
 
+    private val pendingLocationDao by lazy {
+        TrackerDatabase.getInstance(this).pendingLocationDao()
+    }
+
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(locationResult: LocationResult) {
             val location: Location = locationResult.lastLocation ?: return
@@ -51,6 +58,49 @@ class TrackerService : Service() {
                 "TrackerService",
                 "Location update: ${location.latitude}, ${location.longitude}, accuracy=${location.accuracy}"
             )
+
+            val point = LocationPoint(
+                deviceId = deviceId,
+                latitude = location.latitude,
+                longitude = location.longitude,
+                accuracy = location.accuracy,
+                timestamp = System.currentTimeMillis()
+            )
+
+            serviceScope.launch {
+                try {
+                    TrackerApi.sendLocation(point)
+
+                    Log.d(
+                        "TrackerService",
+                        "Location sent: $point"
+                    )
+
+                    flushPendingLocations()
+
+                } catch (e: Exception) {
+                    Log.e(
+                        "TrackerService",
+                        "Location send failed, saving locally",
+                        e
+                    )
+
+                    pendingLocationDao.insert(
+                        PendingLocationEntity(
+                            deviceId = point.deviceId,
+                            latitude = point.latitude,
+                            longitude = point.longitude,
+                            accuracy = point.accuracy,
+                            timestamp = point.timestamp
+                        )
+                    )
+
+                    Log.d(
+                        "TrackerService",
+                        "Location saved locally"
+                    )
+                }
+            }
         }
     }
 
@@ -212,7 +262,6 @@ class TrackerService : Service() {
             "TrackerService",
             "Server command applied: ${command.type} -> $mode"
         )
-
         TrackerApi.acknowledgeCommand(
             commandId = command.id,
             success = true
@@ -312,6 +361,47 @@ class TrackerService : Service() {
             .getPackageInfo(packageName, 0)
             .versionName
             ?: "unknown"
+    }
+
+    private suspend fun flushPendingLocations() {
+        val pendingLocations = pendingLocationDao.getAll()
+
+        if (pendingLocations.isEmpty()) {
+            return
+        }
+
+        Log.d(
+            "TrackerService",
+            "Pending locations found: ${pendingLocations.size}"
+        )
+
+        for (location in pendingLocations) {
+            val point = LocationPoint(
+                deviceId = location.deviceId,
+                latitude = location.latitude,
+                longitude = location.longitude,
+                accuracy = location.accuracy,
+                timestamp = location.timestamp
+            )
+
+            try {
+                TrackerApi.sendLocation(point)
+                pendingLocationDao.delete(location)
+
+                Log.d(
+                    "TrackerService",
+                    "Pending location sent and deleted: id=${location.id}"
+                )
+            } catch (e: Exception) {
+                Log.e(
+                    "TrackerService",
+                    "Failed to send pending location: id=${location.id}",
+                    e
+                )
+
+                break
+            }
+        }
     }
 
     companion object {
