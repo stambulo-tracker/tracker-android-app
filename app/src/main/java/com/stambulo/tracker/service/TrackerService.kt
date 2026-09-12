@@ -1,28 +1,16 @@
 package com.stambulo.tracker.service
 
-import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
-import android.content.IntentFilter
-import android.location.Location
-import android.os.BatteryManager
-import android.os.Build
 import android.os.IBinder
-import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.google.android.gms.location.LocationCallback
-import com.google.android.gms.location.LocationRequest
-import com.google.android.gms.location.LocationResult
-import com.google.android.gms.location.LocationServices
-import com.google.android.gms.location.Priority
 import com.stambulo.tracker.R
-import com.stambulo.tracker.data.local.PendingLocationEntity
 import com.stambulo.tracker.data.local.TrackerDatabase
 import com.stambulo.tracker.device.DeviceIdProvider
-import com.stambulo.tracker.model.LocationPoint
+import com.stambulo.tracker.device.DeviceInfoProvider
 import com.stambulo.tracker.model.TrackerCommand
 import com.stambulo.tracker.model.TrackerHeartbeat
 import com.stambulo.tracker.model.TrackingMode
@@ -34,6 +22,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
 class TrackerService : Service() {
 
     private var trackingMode: TrackingMode = TrackingMode.IDLE
@@ -41,73 +30,23 @@ class TrackerService : Service() {
     private var heartbeatStarted = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deviceId by lazy { DeviceIdProvider.getDeviceId(this) }
-
-    private val fusedLocationClient by lazy {
-        LocationServices.getFusedLocationProviderClient(this)
+    private val deviceInfoProvider by lazy { DeviceInfoProvider(this) }
+    private val locationRepository by lazy {
+        LocationRepository(TrackerDatabase.getInstance(this).pendingLocationDao())
     }
-
-    private val pendingLocationDao by lazy {
-        TrackerDatabase.getInstance(this).pendingLocationDao()
-    }
-
-    private val locationCallback = object : LocationCallback() {
-        override fun onLocationResult(locationResult: LocationResult) {
-            val location: Location = locationResult.lastLocation ?: return
-
-            Log.d(
-                "TrackerService",
-                "Location update: ${location.latitude}, ${location.longitude}, accuracy=${location.accuracy}"
-            )
-
-            val point = LocationPoint(
-                deviceId = deviceId,
-                latitude = location.latitude,
-                longitude = location.longitude,
-                accuracy = location.accuracy,
-                timestamp = System.currentTimeMillis()
-            )
-
+    private val locationTracker by lazy {
+        LocationTracker(this, deviceId) { point ->
             serviceScope.launch {
-                try {
-                    TrackerApi.sendLocation(point)
-
-                    Log.d(
-                        "TrackerService",
-                        "Location sent: $point"
-                    )
-
-                    flushPendingLocations()
-
-                } catch (e: Exception) {
-                    Log.e(
-                        "TrackerService",
-                        "Location send failed, saving locally",
-                        e
-                    )
-
-                    pendingLocationDao.insert(
-                        PendingLocationEntity(
-                            deviceId = point.deviceId,
-                            latitude = point.latitude,
-                            longitude = point.longitude,
-                            accuracy = point.accuracy,
-                            timestamp = point.timestamp
-                        )
-                    )
-
-                    Log.d(
-                        "TrackerService",
-                        "Location saved locally"
-                    )
-                }
+                locationRepository.deliver(point)
             }
         }
     }
+    private val commandHandler = CommandHandler()
 
     override fun onCreate() {
         super.onCreate()
-        Log.d("TrackerService", "Service created")
-        Log.d("TrackerService", "Device ID: $deviceId")
+        Log.d(TAG, "Service created")
+        Log.d(TAG, "Device ID: $deviceId")
         createNotificationChannel()
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -122,16 +61,10 @@ class TrackerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Log.d(
-            "TrackerService",
-            "Service started: intent=$intent, flags=$flags, startId=$startId"
-        )
+        Log.d(TAG, "Service started: intent=$intent, flags=$flags, startId=$startId")
 
         val modeName = intent?.getStringExtra(EXTRA_TRACKING_MODE)
-        Log.d(
-            "TrackerService",
-            "Intent tracking mode: $modeName"
-        )
+        Log.d(TAG, "Intent tracking mode: $modeName")
 
         val mode = modeName
             ?.let { runCatching { TrackingMode.valueOf(it) }.getOrNull() }
@@ -142,33 +75,25 @@ class TrackerService : Service() {
     }
 
     override fun onDestroy() {
-        Log.d("TrackerService", "Service destroyed")
-        stopLocationUpdates()
+        Log.d(TAG, "Service destroyed")
+        locationTracker.stop()
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    override fun onBind(intent: Intent?): IBinder? {
-        return null
-    }
+    override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startBackgroundWork() {
         serviceScope.launch {
             try {
                 val health = TrackerApi.getHealth()
-                Log.d("TrackerService", "Server health: $health")
+                Log.d(TAG, "Server health: $health")
 
                 sendHeartbeat()
-
                 startCommandPolling()
                 startHeartbeatLoop()
-
             } catch (e: Exception) {
-                Log.e(
-                    "TrackerService",
-                    "Service startup request failed",
-                    e
-                )
+                Log.e(TAG, "Service startup request failed", e)
             }
         }
     }
@@ -176,19 +101,19 @@ class TrackerService : Service() {
     private suspend fun sendHeartbeat() {
         val heartbeat = TrackerHeartbeat(
             deviceId = deviceId,
-            name = getDeviceName(),
-            batteryLevel = getBatteryLevel(),
-            appVersion = getAppVersion()
+            name = deviceInfoProvider.getDeviceName(),
+            batteryLevel = deviceInfoProvider.getBatteryLevel(),
+            appVersion = deviceInfoProvider.getAppVersion()
         )
 
         TrackerApi.sendHeartbeat(heartbeat)
 
         Log.d(
-            "TrackerService",
+            TAG,
             "Heartbeat sent: deviceId=$deviceId, " +
-                    "name=${heartbeat.name}, " +
-                    "battery=${heartbeat.batteryLevel}, " +
-                    "version=${heartbeat.appVersion}"
+                "name=${heartbeat.name}, " +
+                "battery=${heartbeat.batteryLevel}, " +
+                "version=${heartbeat.appVersion}"
         )
     }
 
@@ -199,24 +124,23 @@ class TrackerService : Service() {
             NotificationManager.IMPORTANCE_LOW
         )
 
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(channel)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
     private fun setTrackingMode(mode: TrackingMode) {
         trackingMode = mode
+        Log.d(TAG, "Tracking mode changed to: $mode")
 
-        Log.d("TrackerService", "Tracking mode changed to: $mode")
-
-        stopLocationUpdates()
-
+        locationTracker.stop()
         if (mode != TrackingMode.IDLE) {
-            startLocationUpdates(mode)
+            locationTracker.start(mode)
         }
     }
 
     private fun startCommandPolling() {
-        if (commandPollingStarted) { return }
+        if (commandPollingStarted) {
+            return
+        }
         commandPollingStarted = true
 
         serviceScope.launch {
@@ -225,188 +149,64 @@ class TrackerService : Service() {
                     val command = TrackerApi.getCommand(deviceId)
 
                     if (command == null) {
-                        Log.d("TrackerService", "No pending command")
+                        Log.d(TAG, "No pending command")
                     } else {
-                        Log.d("TrackerService", "Command received: $command")
+                        Log.d(TAG, "Command received: $command")
                         applyServerCommand(command)
                     }
                 } catch (e: Exception) {
-                    Log.e("TrackerService", "Command polling failed", e)
+                    Log.e(TAG, "Command polling failed", e)
                 }
 
-                delay(30_000L)
+                delay(COMMAND_POLL_INTERVAL_MILLIS)
             }
         }
     }
 
     private suspend fun applyServerCommand(command: TrackerCommand) {
-        val mode = when (command.type) {
-            "COARSE" -> TrackingMode.COARSE
-            "MEDIUM" -> TrackingMode.MEDIUM
-            "PRECISE" -> TrackingMode.PRECISE
-            "STOP" -> TrackingMode.IDLE
-            else -> null
-        }
+        val mode = commandHandler.mapTrackingMode(command.type)
 
         if (mode == null) {
-            Log.e(
-                "TrackerService",
-                "Unknown server command type: ${command.type}"
-            )
+            Log.e(TAG, "Unknown server command type: ${command.type}")
             return
         }
 
         setTrackingMode(mode)
+        Log.d(TAG, "Server command applied: ${command.type} -> $mode")
 
-        Log.d(
-            "TrackerService",
-            "Server command applied: ${command.type} -> $mode"
-        )
         TrackerApi.acknowledgeCommand(
             commandId = command.id,
             success = true
         )
 
-        Log.d(
-            "TrackerService",
-            "Command acknowledged: id=${command.id}"
-        )
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun startLocationUpdates(mode: TrackingMode) {
-
-        val intervalMillis = when (mode) {
-            TrackingMode.COARSE -> 10 * 60 * 1000L
-            TrackingMode.MEDIUM -> 5 * 60 * 1000L
-            TrackingMode.PRECISE -> 60 * 1000L
-            TrackingMode.IDLE -> return
-        }
-
-        val request = LocationRequest.Builder(
-            Priority.PRIORITY_HIGH_ACCURACY,
-            intervalMillis
-        ).build()
-
-        fusedLocationClient.requestLocationUpdates(
-            request,
-            locationCallback,
-            Looper.getMainLooper()
-        )
-
-        Log.d(
-            "TrackerService",
-            "Location updates started, interval=$intervalMillis ms"
-        )
+        Log.d(TAG, "Command acknowledged: id=${command.id}")
     }
 
     private fun startHeartbeatLoop() {
         if (heartbeatStarted) {
             return
         }
-
         heartbeatStarted = true
 
         serviceScope.launch {
             while (isActive) {
-                delay(120_000L)
+                delay(HEARTBEAT_INTERVAL_MILLIS)
 
                 try {
                     sendHeartbeat()
                 } catch (e: Exception) {
-                    Log.e(
-                        "TrackerService",
-                        "Heartbeat failed",
-                        e
-                    )
+                    Log.e(TAG, "Heartbeat failed", e)
                 }
-            }
-        }
-    }
-
-    private fun stopLocationUpdates() {
-        fusedLocationClient.removeLocationUpdates(locationCallback)
-        Log.d("TrackerService", "Location updates stopped")
-    }
-
-    private fun getDeviceName(): String {
-        return "${Build.MANUFACTURER} ${Build.MODEL}"
-    }
-
-    private fun getBatteryLevel(): Int? {
-        val batteryIntent = registerReceiver(
-            null,
-            IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        ) ?: return null
-
-        val level = batteryIntent.getIntExtra(
-            BatteryManager.EXTRA_LEVEL,
-            -1
-        )
-
-        val scale = batteryIntent.getIntExtra(
-            BatteryManager.EXTRA_SCALE,
-            -1
-        )
-
-        if (level < 0 || scale <= 0) {
-            return null
-        }
-
-        return (level * 100 / scale)
-    }
-
-    private fun getAppVersion(): String {
-        return packageManager
-            .getPackageInfo(packageName, 0)
-            .versionName
-            ?: "unknown"
-    }
-
-    private suspend fun flushPendingLocations() {
-        val pendingLocations = pendingLocationDao.getAll()
-
-        if (pendingLocations.isEmpty()) {
-            return
-        }
-
-        Log.d(
-            "TrackerService",
-            "Pending locations found: ${pendingLocations.size}"
-        )
-
-        for (location in pendingLocations) {
-            val point = LocationPoint(
-                deviceId = location.deviceId,
-                latitude = location.latitude,
-                longitude = location.longitude,
-                accuracy = location.accuracy,
-                timestamp = location.timestamp
-            )
-
-            try {
-                TrackerApi.sendLocation(point)
-                pendingLocationDao.delete(location)
-
-                Log.d(
-                    "TrackerService",
-                    "Pending location sent and deleted: id=${location.id}"
-                )
-            } catch (e: Exception) {
-                Log.e(
-                    "TrackerService",
-                    "Failed to send pending location: id=${location.id}",
-                    e
-                )
-
-                break
             }
         }
     }
 
     companion object {
         const val EXTRA_TRACKING_MODE = "tracking_mode"
+        private const val TAG = "TrackerService"
         private const val CHANNEL_ID = "tracker_service_channel"
         private const val NOTIFICATION_ID = 1
+        private const val COMMAND_POLL_INTERVAL_MILLIS = 30_000L
+        private const val HEARTBEAT_INTERVAL_MILLIS = 120_000L
     }
 }
