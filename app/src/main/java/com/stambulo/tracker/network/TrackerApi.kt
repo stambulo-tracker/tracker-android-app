@@ -1,6 +1,7 @@
 package com.stambulo.tracker.network
 
 import com.stambulo.tracker.model.CommandAck
+import com.stambulo.tracker.model.LocationPoint
 import com.stambulo.tracker.model.TrackerCommand
 import com.stambulo.tracker.model.TrackerHeartbeat
 import io.ktor.client.call.body
@@ -68,6 +69,18 @@ object TrackerApi {
 
         if (!response.status.isSuccess()) {
             error("Heartbeat failed: ${response.status}")
+        }
+    }
+
+    suspend fun sendLocation(point: LocationPoint) {
+        val response: HttpResponse =
+            ApiClient.httpClient.post("$BASE_URL/location") {
+                contentType(ContentType.Application.Json)
+                setBody(point)
+            }
+
+        if (!response.status.isSuccess()) {
+            error("Location send failed: ${response.status}")
         }
     }
 }
