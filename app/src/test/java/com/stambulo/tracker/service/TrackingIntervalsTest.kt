@@ -7,8 +7,8 @@ import org.junit.Test
 
 class TrackingIntervalsTest {
     @Test
-    fun `coarse tracking interval is ten minutes`() {
-        assertEquals(600_000L, trackingIntervalFor(TrackingMode.COARSE))
+    fun `coarse tracking interval is thirty minutes`() {
+        assertEquals(1_800_000L, trackingIntervalFor(TrackingMode.COARSE))
     }
 
     @Test
@@ -17,8 +17,8 @@ class TrackingIntervalsTest {
     }
 
     @Test
-    fun `precise tracking interval is one minute`() {
-        assertEquals(60_000L, trackingIntervalFor(TrackingMode.PRECISE))
+    fun `precise tracking interval is thirty seconds`() {
+        assertEquals(30_000L, trackingIntervalFor(TrackingMode.PRECISE))
     }
 
     @Test

@@ -97,17 +97,13 @@ class TrackerService : Service() {
 
     private fun startBackgroundWork() {
         serviceScope.launch {
-            try {
-                val health = TrackerApi.getHealth()
-                Log.d(TAG, "Server health: $health")
-
-                sendHeartbeat()
-                startCommandPolling()
-                startHeartbeatLoop()
-            } catch (e: Exception) {
-                Log.e(TAG, "Service startup request failed", e)
-            }
+            runCatching { TrackerApi.getHealth() }
+                .onSuccess { Log.d(TAG, "Server health: $it") }
+                .onFailure { Log.e(TAG, "Server health check failed", it) }
         }
+
+        startCommandPolling()
+        startHeartbeatLoop()
     }
 
     private suspend fun sendHeartbeat() {
@@ -143,12 +139,10 @@ class TrackerService : Service() {
         trackingMode = mode
         Log.d(TAG, "Tracking mode changed to: $mode")
 
-        locationTracker.stop()
-        if (mode != TrackingMode.IDLE) {
-            locationTracker.start(mode)
-        }
+        applyTrackingMode(mode, locationTracker::stop, locationTracker::start)
     }
 
+    @Suppress("TooGenericExceptionCaught")
     private fun startCommandPolling() {
         if (commandPollingStarted) {
             return
@@ -190,17 +184,11 @@ class TrackerService : Service() {
         }
         heartbeatStarted = true
 
-        serviceScope.launch {
-            while (isActive) {
-                delay(HEARTBEAT_INTERVAL_MILLIS)
-
-                try {
-                    sendHeartbeat()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Heartbeat failed", e)
-                }
-            }
-        }
+        serviceScope.launchHeartbeatLoop(
+            intervalMillis = HEARTBEAT_INTERVAL_MILLIS,
+            sendHeartbeat = { sendHeartbeat() },
+            onFailure = { Log.e(TAG, "Heartbeat failed", it) }
+        )
     }
 
     companion object {

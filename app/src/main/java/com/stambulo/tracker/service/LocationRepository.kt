@@ -9,6 +9,7 @@ internal class LocationRepository(
     private val pendingLocationDao: PendingLocationDao,
     private val locationDeliveryApi: LocationDeliveryApi = TrackerLocationDeliveryApi
 ) {
+    @Suppress("TooGenericExceptionCaught")
     suspend fun deliver(point: LocationPoint) {
         try {
             locationDeliveryApi.sendLocation(point)
@@ -31,6 +32,7 @@ internal class LocationRepository(
         }
     }
 
+    @Suppress("TooGenericExceptionCaught")
     private suspend fun flushPendingLocations() {
         val pendingLocations = pendingLocationDao.getAll()
 
