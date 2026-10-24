@@ -1,0 +1,34 @@
+package com.stambulo.tracker.service
+
+import com.stambulo.tracker.model.TrackingMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+internal fun applyTrackingMode(
+    mode: TrackingMode,
+    stopLocationUpdates: () -> Unit,
+    startLocationUpdates: (TrackingMode) -> Unit
+) {
+    stopLocationUpdates()
+    if (mode != TrackingMode.IDLE) {
+        startLocationUpdates(mode)
+    }
+}
+
+@Suppress("TooGenericExceptionCaught")
+internal fun CoroutineScope.launchHeartbeatLoop(
+    intervalMillis: Long,
+    sendHeartbeat: suspend () -> Unit,
+    onFailure: (Exception) -> Unit
+) = launch {
+    while (isActive) {
+        try {
+            sendHeartbeat()
+        } catch (e: Exception) {
+            onFailure(e)
+        }
+        delay(intervalMillis)
+    }
+}

@@ -38,7 +38,9 @@ class DeviceInfoProvider(
                 return null
             }
 
-            return level * 100 / scale
+            return level * PERCENT_SCALE / scale
         }
+
+        private const val PERCENT_SCALE = 100
     }
 }
