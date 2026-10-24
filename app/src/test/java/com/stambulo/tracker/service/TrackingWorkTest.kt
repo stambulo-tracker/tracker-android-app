@@ -1,11 +1,13 @@
 package com.stambulo.tracker.service
 
 import com.stambulo.tracker.model.TrackingMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -74,5 +76,20 @@ class TrackingWorkTest {
 
         assertEquals(2, attempts)
         assertEquals(1, failures.size)
+    }
+
+    @Test
+    fun `heartbeat cancellation is rethrown and is not reported as a send failure`() = runTest {
+        val failures = mutableListOf<Exception>()
+        val job = backgroundScope.launchHeartbeatLoop(
+            intervalMillis = 120_000L,
+            sendHeartbeat = { throw CancellationException("service stopped") },
+            onFailure = failures::add
+        )
+
+        runCurrent()
+
+        assertTrue(job.isCancelled)
+        assertTrue(failures.isEmpty())
     }
 }

@@ -1,6 +1,7 @@
 package com.stambulo.tracker.service
 
 import com.stambulo.tracker.model.TrackingMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -26,6 +27,8 @@ internal fun CoroutineScope.launchHeartbeatLoop(
     while (isActive) {
         try {
             sendHeartbeat()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             onFailure(e)
         }
