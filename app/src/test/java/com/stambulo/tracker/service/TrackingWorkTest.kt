@@ -13,13 +13,13 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class TrackingWorkTest {
     @Test
-    fun `switching modes stops old updates and starts the selected mode`() {
+    fun `active modes are delegated to the location scheduler without an intermediate idle`() {
         val events = mutableListOf<String>()
 
         applyTrackingMode(TrackingMode.COARSE, { events += "stop" }, { events += "start:$it" })
         applyTrackingMode(TrackingMode.PRECISE, { events += "stop" }, { events += "start:$it" })
 
-        assertEquals(listOf("stop", "start:COARSE", "stop", "start:PRECISE"), events)
+        assertEquals(listOf("start:COARSE", "start:PRECISE"), events)
     }
 
     @Test

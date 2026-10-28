@@ -88,7 +88,7 @@ class TrackerService : Service() {
 
     override fun onDestroy() {
         Log.d(TAG, "Service destroyed")
-        locationTracker.stop()
+        locationTracker.close()
         serviceScope.cancel()
         super.onDestroy()
     }

@@ -12,8 +12,9 @@ internal fun applyTrackingMode(
     stopLocationUpdates: () -> Unit,
     startLocationUpdates: (TrackingMode) -> Unit
 ) {
-    stopLocationUpdates()
-    if (mode != TrackingMode.IDLE) {
+    if (mode == TrackingMode.IDLE) {
+        stopLocationUpdates()
+    } else {
         startLocationUpdates(mode)
     }
 }
