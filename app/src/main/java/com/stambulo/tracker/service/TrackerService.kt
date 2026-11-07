@@ -18,12 +18,24 @@ import com.stambulo.tracker.model.TrackerHeartbeat
 import com.stambulo.tracker.model.TrackingMode
 import com.stambulo.tracker.network.TrackerApi
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+
+internal data class TrackerStatus(
+    val running: Boolean = false,
+    val mode: TrackingMode = TrackingMode.IDLE,
+    val lastHeartbeat: Long? = null,
+    val lastLocationSent: Long? = null
+)
 
 class TrackerService : Service() {
 
@@ -32,9 +44,12 @@ class TrackerService : Service() {
     private var heartbeatStarted = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deviceId by lazy { DeviceIdProvider.getDeviceId(this) }
+    private val modePreferences by lazy { getSharedPreferences("tracker_mode", MODE_PRIVATE) }
     private val deviceInfoProvider by lazy { DeviceInfoProvider(this) }
     private val locationRepository by lazy {
-        LocationRepository(TrackerDatabase.getInstance(this).pendingLocationDao())
+        LocationRepository(TrackerDatabase.getInstance(this).pendingLocationDao()) {
+            status.update { it.copy(lastLocationSent = System.currentTimeMillis()) }
+        }
     }
     private val locationTracker by lazy {
         LocationTracker(this, deviceId) { point ->
@@ -48,11 +63,26 @@ class TrackerService : Service() {
         ServerCommandProcessor(
             commandHandler = commandHandler,
             applyTrackingMode = { command, mode ->
-                setTrackingMode(mode)
-                Log.d(TAG, "Server command applied: ${command.type} -> $mode")
+                if (modePreferences.getLong("commandId", Long.MIN_VALUE) != command.id) {
+                    check(modePreferences.edit().putString("mode", mode.name)
+                        .putLong("commandId", command.id).commit()) { "Could not save tracking mode" }
+                    withContext(Dispatchers.Main.immediate) { setTrackingMode(mode) }
+                    Log.d(TAG, "Server command applied: id=${command.id} mode=$mode")
+                } else {
+                    Log.d(TAG, "Retrying ACK: id=${command.id}")
+                }
             },
             acknowledgeCommand = { commandId ->
-                TrackerApi.acknowledgeCommand(commandId, success = true)
+                val started = SystemClock.elapsedRealtime()
+                try {
+                    TrackerApi.acknowledgeCommand(commandId, success = true)
+                    Log.d(TAG, "Command acknowledged: id=$commandId durationMs=${SystemClock.elapsedRealtime() - started}")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Command ACK failed: id=$commandId durationMs=${SystemClock.elapsedRealtime() - started}", e)
+                    throw e
+                }
             }
         )
     }
@@ -71,20 +101,15 @@ class TrackerService : Service() {
             .build()
 
         startForeground(NOTIFICATION_ID, notification)
+        status.update { it.copy(running = true) }
+        val savedMode = modePreferences.getString("mode", null)
+        savedMode?.let { setTrackingMode(TrackingMode.valueOf(it)) }
         startBackgroundWork()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "Service started: intent=$intent, flags=$flags, startId=$startId")
 
-        val modeName = intent?.getStringExtra(EXTRA_TRACKING_MODE)
-        Log.d(TAG, "Intent tracking mode: $modeName")
-
-        val mode = modeName
-            ?.let { runCatching { TrackingMode.valueOf(it) }.getOrNull() }
-            ?: TrackingMode.IDLE
-
-        setTrackingMode(mode)
         return START_STICKY
     }
 
@@ -92,6 +117,7 @@ class TrackerService : Service() {
         Log.d(TAG, "Service destroyed")
         locationTracker.close()
         serviceScope.cancel()
+        status.update { it.copy(running = false) }
         super.onDestroy()
     }
 
@@ -117,13 +143,11 @@ class TrackerService : Service() {
         )
 
         TrackerApi.sendHeartbeat(heartbeat)
+        status.update { it.copy(lastHeartbeat = System.currentTimeMillis()) }
 
         Log.d(
             TAG,
-            "Heartbeat sent: deviceId=$deviceId, " +
-                "name=${heartbeat.name}, " +
-                "battery=${heartbeat.batteryLevel}, " +
-                "version=${heartbeat.appVersion}"
+            "Heartbeat sent"
         )
     }
 
@@ -138,7 +162,9 @@ class TrackerService : Service() {
     }
 
     private fun setTrackingMode(mode: TrackingMode) {
+        if (mode == trackingMode) return
         trackingMode = mode
+        status.update { it.copy(mode = mode) }
         Log.d(TAG, "Tracking mode changed to: $mode")
 
         applyTrackingMode(mode, locationTracker::stop, locationTracker::start)
@@ -153,17 +179,21 @@ class TrackerService : Service() {
 
         serviceScope.launch {
             while (isActive) {
+                val started = SystemClock.elapsedRealtime()
                 try {
                     val command = TrackerApi.getCommand(deviceId)
+                    Log.d(TAG, "Command poll completed: id=${command?.id} durationMs=${SystemClock.elapsedRealtime() - started}")
 
                     if (command == null) {
                         Log.d(TAG, "No pending command")
                     } else {
-                        Log.d(TAG, "Command received: $command")
+                        Log.d(TAG, "Command received: id=${command.id} type=${command.type} createdAt=${command.createdAt} deliveredAt=${command.deliveredAt}")
                         applyServerCommand(command)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Log.e(TAG, "Command polling failed", e)
+                    Log.e(TAG, "Command cycle failed: elapsedMs=${SystemClock.elapsedRealtime() - started}", e)
                 }
 
                 delay(COMMAND_POLL_INTERVAL_MILLIS)
@@ -177,7 +207,6 @@ class TrackerService : Service() {
             return
         }
 
-        Log.d(TAG, "Command acknowledged: id=${command.id}")
     }
 
     private fun startHeartbeatLoop() {
@@ -186,19 +215,27 @@ class TrackerService : Service() {
         }
         heartbeatStarted = true
 
+        val networkRecovery = AndroidNetworkRecoverySource(getSystemService(ConnectivityManager::class.java))
         serviceScope.launchHeartbeatLoop(
             nowMillis = SystemClock::elapsedRealtime,
             sendHeartbeat = { sendHeartbeat() },
             onFailure = { Log.e(TAG, "Heartbeat failed", it) },
-            networkRecovery = AndroidNetworkRecoverySource(getSystemService(ConnectivityManager::class.java)),
+            networkRecovery = networkRecovery,
             onRecoveryChanged = { recovering ->
                 Log.i(TAG, if (recovering) "Heartbeat recovery started" else "Heartbeat connection restored")
             }
         )
+        serviceScope.launchHeartbeatLoop(
+            nowMillis = SystemClock::elapsedRealtime,
+            sendHeartbeat = { locationRepository.retryPending() },
+            onFailure = { Log.e(TAG, "Pending location retry failed", it) },
+            networkRecovery = networkRecovery
+        )
     }
 
     companion object {
-        const val EXTRA_TRACKING_MODE = "tracking_mode"
+        private val status = MutableStateFlow(TrackerStatus())
+        internal val serviceStatus = status.asStateFlow()
         private const val TAG = "TrackerService"
         private const val CHANNEL_ID = "tracker_service_channel"
         private const val NOTIFICATION_ID = 1

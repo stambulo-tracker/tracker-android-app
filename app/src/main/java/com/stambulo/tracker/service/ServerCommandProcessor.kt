@@ -5,7 +5,7 @@ import com.stambulo.tracker.model.TrackingMode
 
 internal class ServerCommandProcessor(
     private val commandHandler: CommandHandler,
-    private val applyTrackingMode: (TrackerCommand, TrackingMode) -> Unit,
+    private val applyTrackingMode: suspend (TrackerCommand, TrackingMode) -> Unit,
     private val acknowledgeCommand: suspend (Long) -> Unit
 ) {
     suspend fun process(command: TrackerCommand): Boolean {
