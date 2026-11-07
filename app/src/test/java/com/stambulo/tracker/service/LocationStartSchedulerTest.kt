@@ -57,13 +57,17 @@ class LocationStartSchedulerTest {
 
     @Test
     fun `coarse to precise cancels long wait and requests immediately`() = runTest {
-        val fixture = Fixture(this, MemoryStore(point(BASE_TIME - 60_000)))
+        val fixture = Fixture(this, MemoryStore(point(BASE_TIME - 10_000)))
         fixture.scheduler.setMode(TrackingMode.COARSE)
         runCurrent()
         assertTrue(fixture.intervals.isEmpty())
         fixture.scheduler.setMode(TrackingMode.PRECISE)
         runCurrent()
         assertEquals(listOf(30_000L), fixture.intervals)
+        assertTrue(fixture.delivered.isEmpty())
+        val freshPoint = point(BASE_TIME)
+        fixture.callbacks.single()(freshPoint)
+        assertEquals(listOf(freshPoint), fixture.delivered)
         fixture.close()
     }
 

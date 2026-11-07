@@ -37,10 +37,12 @@ internal class LocationStartScheduler(
                     if (requestedMode == mode && (mode == TrackingMode.IDLE || updates?.isActive == true)) continue
                     generation++
                     updates?.cancelAndJoin()
+                    val previousInterval = trackingIntervalFor(mode)
                     mode = requestedMode
                     trackingIntervalFor(mode)?.let { interval ->
                         val requestGeneration = generation
-                        updates = launch { runSubscription(interval, requestGeneration) }
+                        val refreshImmediately = previousInterval != null && interval < previousInterval
+                        updates = launch { runSubscription(interval, requestGeneration, refreshImmediately) }
                     }
                 }
             } finally {
@@ -55,9 +57,11 @@ internal class LocationStartScheduler(
     }
 
     @Suppress("TooGenericExceptionCaught")
-    private suspend fun runSubscription(interval: Long, requestGeneration: Long) {
+    private suspend fun runSubscription(interval: Long, requestGeneration: Long, refreshImmediately: Boolean) {
         try {
-            delay(firstLocationDelay(now(), lastPoint?.timestamp, interval))
+            if (!refreshImmediately) {
+                delay(firstLocationDelay(now(), lastPoint?.timestamp, interval))
+            }
             subscribe(interval) { point -> acceptPoint(requestGeneration, point) }
         } catch (e: CancellationException) {
             throw e
