@@ -4,6 +4,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
@@ -214,15 +215,21 @@ class TrackerService : Service() {
         }
         heartbeatStarted = true
 
+        val networkRecovery = AndroidNetworkRecoverySource(getSystemService(ConnectivityManager::class.java))
         serviceScope.launchHeartbeatLoop(
-            intervalMillis = HEARTBEAT_INTERVAL_MILLIS,
+            nowMillis = SystemClock::elapsedRealtime,
             sendHeartbeat = { sendHeartbeat() },
-            onFailure = { Log.e(TAG, "Heartbeat failed", it) }
+            onFailure = { Log.e(TAG, "Heartbeat failed", it) },
+            networkRecovery = networkRecovery,
+            onRecoveryChanged = { recovering ->
+                Log.i(TAG, if (recovering) "Heartbeat recovery started" else "Heartbeat connection restored")
+            }
         )
         serviceScope.launchHeartbeatLoop(
-            intervalMillis = HEARTBEAT_INTERVAL_MILLIS,
+            nowMillis = SystemClock::elapsedRealtime,
             sendHeartbeat = { locationRepository.retryPending() },
-            onFailure = { Log.e(TAG, "Pending location retry failed", it) }
+            onFailure = { Log.e(TAG, "Pending location retry failed", it) },
+            networkRecovery = networkRecovery
         )
     }
 
@@ -233,6 +240,5 @@ class TrackerService : Service() {
         private const val CHANNEL_ID = "tracker_service_channel"
         private const val NOTIFICATION_ID = 1
         private const val COMMAND_POLL_INTERVAL_MILLIS = 30_000L
-        private const val HEARTBEAT_INTERVAL_MILLIS = 120_000L
     }
 }

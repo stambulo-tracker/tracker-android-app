@@ -5,6 +5,7 @@ import com.stambulo.tracker.model.LocationPoint
 import com.stambulo.tracker.model.TrackerCommand
 import com.stambulo.tracker.model.TrackerHeartbeat
 import io.ktor.client.call.body
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -17,6 +18,7 @@ import io.ktor.http.isSuccess
 object TrackerApi {
 
     private const val BASE_URL = "https://api.stambulo.com"
+    private const val HEARTBEAT_TIMEOUT_MILLIS = 15_000L
 
     suspend fun getHealth(): String {
         val response: HttpResponse =
@@ -63,6 +65,7 @@ object TrackerApi {
     suspend fun sendHeartbeat(heartbeat: TrackerHeartbeat) {
         val response: HttpResponse =
             ApiClient.httpClient.post("$BASE_URL/tracker/heartbeat") {
+                timeout { requestTimeoutMillis = HEARTBEAT_TIMEOUT_MILLIS }
                 contentType(ContentType.Application.Json)
                 setBody(heartbeat)
             }

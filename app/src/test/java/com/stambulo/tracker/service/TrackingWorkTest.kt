@@ -36,7 +36,7 @@ class TrackingWorkTest {
         var trackingMode = TrackingMode.IDLE
         var heartbeatCount = 0
         val job = backgroundScope.launchHeartbeatLoop(
-            intervalMillis = 120_000L,
+            nowMillis = { testScheduler.currentTime },
             sendHeartbeat = { heartbeatCount++ },
             onFailure = { throw it }
         )
@@ -62,7 +62,7 @@ class TrackingWorkTest {
         var attempts = 0
         val failures = mutableListOf<Exception>()
         backgroundScope.launchHeartbeatLoop(
-            intervalMillis = 120_000L,
+            nowMillis = { testScheduler.currentTime },
             sendHeartbeat = {
                 attempts++
                 if (attempts == 1) error("temporary network failure")
@@ -71,7 +71,7 @@ class TrackingWorkTest {
         )
 
         runCurrent()
-        advanceTimeBy(120_000L)
+        advanceTimeBy(20_000L)
         runCurrent()
 
         assertEquals(2, attempts)
@@ -82,7 +82,7 @@ class TrackingWorkTest {
     fun `heartbeat cancellation is rethrown and is not reported as a send failure`() = runTest {
         val failures = mutableListOf<Exception>()
         val job = backgroundScope.launchHeartbeatLoop(
-            intervalMillis = 120_000L,
+            nowMillis = { testScheduler.currentTime },
             sendHeartbeat = { throw CancellationException("service stopped") },
             onFailure = failures::add
         )
