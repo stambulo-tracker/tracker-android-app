@@ -4,7 +4,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.os.PowerManager
+import com.stambulo.tracker.diagnostics.TrackerDiagnostics
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
@@ -43,6 +48,12 @@ class TrackerService : Service() {
     private var commandPollingStarted = false
     private var heartbeatStarted = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val diagnostics by lazy { TrackerDiagnostics(this, serviceScope) }
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            diagnostics.snapshot("POWER", "DEVICE_IDLE_CHANGED")
+        }
+    }
     private val deviceId by lazy { DeviceIdProvider.getDeviceId(this) }
     private val modePreferences by lazy { getSharedPreferences("tracker_mode", MODE_PRIVATE) }
     private val deviceInfoProvider by lazy { DeviceInfoProvider(this) }
@@ -90,6 +101,8 @@ class TrackerService : Service() {
     override fun onCreate() {
         super.onCreate()
         Log.d(TAG, "Service created")
+        diagnostics.snapshot("SERVICE", "CREATED")
+        registerReceiver(powerReceiver, IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
         Log.d(TAG, "Device ID: $deviceId")
         createNotificationChannel()
 
@@ -115,6 +128,8 @@ class TrackerService : Service() {
 
     override fun onDestroy() {
         Log.d(TAG, "Service destroyed")
+        diagnostics.snapshot("SERVICE", "DESTROYED")
+        unregisterReceiver(powerReceiver)
         locationTracker.close()
         serviceScope.cancel()
         status.update { it.copy(running = false) }
@@ -142,7 +157,18 @@ class TrackerService : Service() {
             appVersion = deviceInfoProvider.getAppVersion()
         )
 
-        TrackerApi.sendHeartbeat(heartbeat)
+        val started = SystemClock.elapsedRealtime()
+        diagnostics.snapshot("HEARTBEAT", "HTTP_START")
+        try {
+            TrackerApi.sendHeartbeat(heartbeat)
+            diagnostics.snapshot("HEARTBEAT", "HTTP_SUCCESS", "durationMs=${SystemClock.elapsedRealtime() - started}")
+        } catch (e: CancellationException) {
+            diagnostics.snapshot("HEARTBEAT", "HTTP_CANCELLED", "durationMs=${SystemClock.elapsedRealtime() - started}")
+            throw e
+        } catch (e: Exception) {
+            diagnostics.snapshot("HEARTBEAT", "HTTP_FAILED", "durationMs=${SystemClock.elapsedRealtime() - started} error=${e.javaClass.simpleName}")
+            throw e
+        }
         status.update { it.copy(lastHeartbeat = System.currentTimeMillis()) }
 
         Log.d(
@@ -180,8 +206,10 @@ class TrackerService : Service() {
         serviceScope.launch {
             while (isActive) {
                 val started = SystemClock.elapsedRealtime()
+                diagnostics.snapshot("COMMAND", "POLL_START")
                 try {
                     val command = TrackerApi.getCommand(deviceId)
+                    diagnostics.snapshot("COMMAND", "POLL_SUCCESS", "durationMs=${SystemClock.elapsedRealtime() - started} hasCommand=${command != null}")
                     Log.d(TAG, "Command poll completed: id=${command?.id} durationMs=${SystemClock.elapsedRealtime() - started}")
 
                     if (command == null) {
@@ -193,10 +221,16 @@ class TrackerService : Service() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    diagnostics.snapshot("COMMAND", "POLL_FAILED", "durationMs=${SystemClock.elapsedRealtime() - started} error=${e.javaClass.simpleName}")
                     Log.e(TAG, "Command cycle failed: elapsedMs=${SystemClock.elapsedRealtime() - started}", e)
                 }
 
+                val waitingAt = SystemClock.elapsedRealtime()
                 delay(COMMAND_POLL_INTERVAL_MILLIS)
+                val actualWait = SystemClock.elapsedRealtime() - waitingAt
+                if (actualWait > COMMAND_POLL_INTERVAL_MILLIS + 5_000L) {
+                    diagnostics.snapshot("COMMAND", "WAKEUP_DELAYED", "expectedMs=$COMMAND_POLL_INTERVAL_MILLIS actualMs=$actualWait")
+                }
             }
         }
     }
@@ -220,6 +254,10 @@ class TrackerService : Service() {
             nowMillis = SystemClock::elapsedRealtime,
             sendHeartbeat = { sendHeartbeat() },
             onFailure = { Log.e(TAG, "Heartbeat failed", it) },
+            onAttempt = { recovering, _ -> diagnostics.snapshot("HEARTBEAT", "LOOP_ATTEMPT", "recovering=$recovering") },
+            onWaitCompleted = { planned, actual ->
+                if (actual > planned + 5_000L) diagnostics.snapshot("HEARTBEAT", "WAKEUP_DELAYED", "expectedMs=$planned actualMs=$actual")
+            },
             networkRecovery = networkRecovery,
             onRecoveryChanged = { recovering ->
                 Log.i(TAG, if (recovering) "Heartbeat recovery started" else "Heartbeat connection restored")
