@@ -27,7 +27,9 @@ internal fun CoroutineScope.launchHeartbeatLoop(
     sendHeartbeat: suspend () -> Unit,
     onFailure: (Exception) -> Unit,
     networkRecovery: NetworkRecoverySource = NetworkRecoverySource { AutoCloseable {} },
-    onRecoveryChanged: (Boolean) -> Unit = {}
+    onRecoveryChanged: (Boolean) -> Unit = {},
+    onAttempt: (Boolean, Long) -> Unit = { _, _ -> },
+    onWaitCompleted: (Long, Long) -> Unit = { _, _ -> }
 ) = launch {
     val policy = HeartbeatRetryPolicy(nowMillis)
     val requests = Channel<Unit>(Channel.CONFLATED)
@@ -36,6 +38,7 @@ internal fun CoroutineScope.launchHeartbeatLoop(
     try {
         registration = networkRecovery.subscribe { requests.trySend(Unit) }
         while (isActive) {
+            onAttempt(policy.isRecovering, nowMillis())
             val wasRecovering = policy.isRecovering
             try {
                 sendHeartbeat()
@@ -48,7 +51,10 @@ internal fun CoroutineScope.launchHeartbeatLoop(
             }
             if (wasRecovering != policy.isRecovering) onRecoveryChanged(policy.isRecovering)
 
-            wakeup.awaitNext(policy.nextDelayMillis())
+            val plannedDelay = policy.nextDelayMillis()
+            val waitStarted = nowMillis()
+            wakeup.awaitNext(plannedDelay)
+            onWaitCompleted(plannedDelay, (nowMillis() - waitStarted).coerceAtLeast(0))
         }
     } finally {
         requests.close()
