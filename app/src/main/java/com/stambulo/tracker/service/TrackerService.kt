@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.ConnectivityManager
 import android.os.PowerManager
 import com.stambulo.tracker.diagnostics.TrackerDiagnostics
@@ -49,6 +51,17 @@ class TrackerService : Service() {
     private var heartbeatStarted = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val diagnostics by lazy { TrackerDiagnostics(this, serviceScope) }
+    private val connectivityManager by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { diagnostics.snapshot("NETWORK", "AVAILABLE") }
+        override fun onLost(network: Network) { diagnostics.snapshot("NETWORK", "LOST") }
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            diagnostics.snapshot("NETWORK", "CAPABILITIES_CHANGED")
+        }
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+            diagnostics.snapshot("NETWORK", "BLOCKED_CHANGED", "blocked=$blocked")
+        }
+    }
     private val powerReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             diagnostics.snapshot("POWER", "DEVICE_IDLE_CHANGED")
@@ -102,7 +115,11 @@ class TrackerService : Service() {
         super.onCreate()
         Log.d(TAG, "Service created")
         diagnostics.snapshot("SERVICE", "CREATED")
-        registerReceiver(powerReceiver, IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+        registerReceiver(powerReceiver, IntentFilter().apply {
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        })
+        connectivityManager.registerDefaultNetworkCallback(networkCallback)
         Log.d(TAG, "Device ID: $deviceId")
         createNotificationChannel()
 
@@ -130,6 +147,7 @@ class TrackerService : Service() {
         Log.d(TAG, "Service destroyed")
         diagnostics.snapshot("SERVICE", "DESTROYED")
         unregisterReceiver(powerReceiver)
+        connectivityManager.unregisterNetworkCallback(networkCallback)
         locationTracker.close()
         serviceScope.cancel()
         status.update { it.copy(running = false) }
@@ -249,7 +267,7 @@ class TrackerService : Service() {
         }
         heartbeatStarted = true
 
-        val networkRecovery = AndroidNetworkRecoverySource(getSystemService(ConnectivityManager::class.java))
+        val networkRecovery = AndroidNetworkRecoverySource(connectivityManager)
         serviceScope.launchHeartbeatLoop(
             nowMillis = SystemClock::elapsedRealtime,
             sendHeartbeat = { sendHeartbeat() },
