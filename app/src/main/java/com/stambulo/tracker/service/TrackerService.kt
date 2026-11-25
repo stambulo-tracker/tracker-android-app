@@ -1,300 +1,342 @@
 package com.stambulo.tracker.service
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.IntentFilter
-import android.net.Network
-import android.net.NetworkCapabilities
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.location.LocationManager
 import android.net.ConnectivityManager
-import android.os.PowerManager
-import com.stambulo.tracker.diagnostics.TrackerDiagnostics
 import android.os.IBinder
 import android.os.SystemClock
-import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.stambulo.tracker.BuildConfig
 import com.stambulo.tracker.R
+import com.stambulo.tracker.data.local.DiagnosticEventEntity
 import com.stambulo.tracker.data.local.TrackerDatabase
 import com.stambulo.tracker.device.DeviceIdProvider
 import com.stambulo.tracker.device.DeviceInfoProvider
-import com.stambulo.tracker.model.TrackerCommand
-import com.stambulo.tracker.model.TrackerHeartbeat
-import com.stambulo.tracker.model.TrackingMode
-import com.stambulo.tracker.network.TrackerApi
+import com.stambulo.tracker.diagnostics.TrackerDiagnostics
+import com.stambulo.tracker.location.FreshLocationResult
+import com.stambulo.tracker.location.createFreshLocationProvider
+import com.stambulo.tracker.network.SyncClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal data class TrackerStatus(
     val running: Boolean = false,
-    val mode: TrackingMode = TrackingMode.IDLE,
-    val lastHeartbeat: Long? = null,
-    val lastLocationSent: Long? = null
+    val locationService: Boolean = false,
+    val lastCycle: Long? = null,
+    val lastLocation: String = "Пока нет данных",
+    val lastSync: String = "Пока нет данных",
 )
 
 class TrackerService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val diagnostics by lazy { TrackerDiagnostics(this, scope) }
+    private val alarm by lazy { TrackingAlarm(this) }
+    private val busy = AtomicBoolean(false)
+    private val queueSyncInProgress = AtomicBoolean(false)
+    private val recoveredDuringCycle = AtomicBoolean(false)
 
-    private var trackingMode: TrackingMode = TrackingMode.IDLE
-    private var commandPollingStarted = false
-    private var heartbeatStarted = false
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val diagnostics by lazy { TrackerDiagnostics(this, serviceScope) }
-    private val connectivityManager by lazy { getSystemService(ConnectivityManager::class.java) }
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { diagnostics.snapshot("NETWORK", "AVAILABLE") }
-        override fun onLost(network: Network) { diagnostics.snapshot("NETWORK", "LOST") }
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            diagnostics.snapshot("NETWORK", "CAPABILITIES_CHANGED")
-        }
-        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
-            diagnostics.snapshot("NETWORK", "BLOCKED_CHANGED", "blocked=$blocked")
-        }
-    }
-    private val powerReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            diagnostics.snapshot("POWER", "DEVICE_IDLE_CHANGED")
-        }
-    }
-    private val deviceId by lazy { DeviceIdProvider.getDeviceId(this) }
-    private val modePreferences by lazy { getSharedPreferences("tracker_mode", MODE_PRIVATE) }
-    private val deviceInfoProvider by lazy { DeviceInfoProvider(this) }
-    private val locationRepository by lazy {
-        LocationRepository(TrackerDatabase.getInstance(this).pendingLocationDao()) {
-            status.update { it.copy(lastLocationSent = System.currentTimeMillis()) }
-        }
-    }
-    private val locationTracker by lazy {
-        LocationTracker(this, deviceId) { point ->
-            serviceScope.launch {
-                locationRepository.deliver(point)
-            }
-        }
-    }
-    private val commandHandler = CommandHandler()
-    private val commandProcessor by lazy {
-        ServerCommandProcessor(
-            commandHandler = commandHandler,
-            applyTrackingMode = { command, mode ->
-                if (modePreferences.getLong("commandId", Long.MIN_VALUE) != command.id) {
-                    check(modePreferences.edit().putString("mode", mode.name)
-                        .putLong("commandId", command.id).commit()) { "Could not save tracking mode" }
-                    withContext(Dispatchers.Main.immediate) { setTrackingMode(mode) }
-                    Log.d(TAG, "Server command applied: id=${command.id} mode=$mode")
-                } else {
-                    Log.d(TAG, "Retrying ACK: id=${command.id}")
-                }
+    @Volatile private var retryNeeded = false
+
+    @Volatile private var currentCycle = "none"
+    private var networkRegistration: AutoCloseable? = null
+    private val cycle by lazy { testCycleFactory?.invoke(this) ?: createCycle() }
+
+    private fun createCycle(): TrackingCycle {
+        val dao = TrackerDatabase.getInstance(this).locationQueueDao()
+        val gps = createFreshLocationProvider(this)
+        val info = DeviceInfoProvider(this)
+        val coordinator =
+            SyncCoordinator(dao, SyncClient(BuildConfig.TRACKER_V2_BASE_URL), onEvent = { event, detail ->
+                diagnostics.snapshot("SYNC", event, "session=$session cycle=$currentCycle $detail")
+            })
+        return TrackingCycle(
+            deviceState = {
+                SyncDeviceState(DeviceIdProvider.getDeviceId(this), info.getDeviceName(), info.getBatteryLevel())
             },
-            acknowledgeCommand = { commandId ->
-                val started = SystemClock.elapsedRealtime()
-                try {
-                    TrackerApi.acknowledgeCommand(commandId, success = true)
-                    Log.d(TAG, "Command acknowledged: id=$commandId durationMs=${SystemClock.elapsedRealtime() - started}")
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.e(TAG, "Command ACK failed: id=$commandId durationMs=${SystemClock.elapsedRealtime() - started}", e)
-                    throw e
-                }
-            }
+            location = {
+                val start = SystemClock.elapsedRealtime()
+                diagnostics.snapshot("GPS", "START", "session=$session cycle=$currentCycle")
+                val result = gps.get()
+                diagnostics.snapshot(
+                    "GPS",
+                    "RESULT",
+                    "session=$session cycle=$currentCycle result=${result.javaClass.simpleName} " +
+                        "durationMs=${SystemClock.elapsedRealtime() - start}",
+                )
+                result
+            },
+            persist = {
+                dao.insert(it)
+                diagnostics.snapshot("ROOM", "INSERTED", "session=$session cycle=$currentCycle")
+            },
+            onPersistFailure = { error ->
+                diagnostics.snapshot(
+                    "ROOM", "INSERT_FAILED", "session=$session cycle=$currentCycle error=${error.javaClass.simpleName}",
+                )
+            },
+            synchronize = {
+                val start = SystemClock.elapsedRealtime()
+                val result = coordinator.sync(it)
+                diagnostics.snapshot(
+                    "SYNC",
+                    "RESULT",
+                    "result=${result.javaClass.simpleName} durationMs=${SystemClock.elapsedRealtime() - start}",
+                )
+                result
+            },
+            cleanup = {
+                val now = System.currentTimeMillis()
+                dao.pruneExpired(Math.multiplyExact(now, MICROS_PER_MILLI), now, SystemClock.elapsedRealtime())
+            },
         )
     }
 
     override fun onCreate() {
         super.onCreate()
-        Log.d(TAG, "Service created")
-        diagnostics.snapshot("SERVICE", "CREATED")
-        registerReceiver(powerReceiver, IntentFilter().apply {
-            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
-            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
-        })
-        connectivityManager.registerDefaultNetworkCallback(networkCallback)
-        Log.d(TAG, "Device ID: $deviceId")
-        createNotificationChannel()
-
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Tracker")
-            .setContentText("Tracker is running")
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setOngoing(true)
-            .build()
-
-        startForeground(NOTIFICATION_ID, notification)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Tracker Service", NotificationManager.IMPORTANCE_LOW),
+        )
+        alarm.enable()
+        alarm.reschedule()
+        DeferredSyncJob.schedule(this)
+        if (!startTypedForeground()) {
+            DeferredSyncJob.schedule(this)
+            showResumeNotification(this)
+            stopSelf()
+            return
+        }
+        active = this
         status.update { it.copy(running = true) }
-        val savedMode = modePreferences.getString("mode", null)
-        savedMode?.let { setTrackingMode(TrackingMode.valueOf(it)) }
-        startBackgroundWork()
+        diagnostics.snapshot("SERVICE", "STARTED")
+        networkRegistration =
+            AndroidNetworkRecoverySource(getSystemService(ConnectivityManager::class.java)).subscribe {
+                if (busy.get()) recoveredDuringCycle.set(true)
+                if (retryNeeded) {
+                    diagnostics.snapshot("NETWORK", "RECOVERED")
+                    if (!busy.get()) synchronizeQueuedLocations("NETWORK_RECOVERY")
+                }
+            }
+        requestCycle(SystemClock.elapsedRealtime(), "START")
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Log.d(TAG, "Service started: intent=$intent, flags=$flags, startId=$startId")
-
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int,
+    ): Int {
+        if (intent?.action == ACTION_REFRESH_FOREGROUND && !startTypedForeground()) stopSelf()
         return START_STICKY
     }
 
+    private fun startTypedForeground(): Boolean {
+        val locationEnabled =
+            getSystemService(LocationManager::class.java).isLocationEnabled &&
+                listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                    .any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+        val notification =
+            NotificationCompat
+                .Builder(this, CHANNEL_ID)
+                .setContentTitle("Tracker")
+                .setContentText("Отслеживание включено")
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setOngoing(true)
+                .build()
+        if (!locationEnabled) {
+            recordFailure("location_unavailable")
+            return false
+        }
+        return try {
+            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+            status.update { it.copy(locationService = true) }
+            true
+        } catch (e: SecurityException) {
+            recordFailure(e.javaClass.simpleName)
+            false
+        } catch (e: IllegalStateException) {
+            recordFailure(e.javaClass.simpleName)
+            false
+        }
+    }
+
+    // Recovery diagnostics are best-effort and must not cause another service failure.
+    @Suppress("TooGenericExceptionCaught")
+    private fun recordFailure(reason: String) {
+        val app = applicationContext
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                TrackerDatabase.getInstance(app).diagnosticEventDao().insertAndTrim(
+                    DiagnosticEventEntity(
+                        timestamp = System.currentTimeMillis(),
+                        elapsedRealtime = SystemClock.elapsedRealtime(),
+                        category = "SERVICE",
+                        event = "START_FAILED",
+                        details = "session=$session reason=$reason",
+                    ),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("TrackerService", "Cannot record startup failure: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    @Suppress("LongMethod")
+    private fun requestCycle(
+        due: Long,
+        source: String,
+        received: Long = SystemClock.elapsedRealtime(),
+    ) {
+        if (!busy.compareAndSet(false, true)) {
+            diagnostics.snapshot("CYCLE", "BUSY", "source=$source")
+            return
+        }
+        recoveredDuringCycle.set(false)
+        currentCycle = UUID.randomUUID().toString()
+        scope.launch {
+            val start = SystemClock.elapsedRealtime()
+            diagnostics.snapshot(
+                "CYCLE",
+                "START",
+                "session=$session cycle=$currentCycle source=$source due=$due received=$received delayMs=${(received - due).coerceAtLeast(
+                    0,
+                )} start=$start",
+            )
+            try {
+                when (val result = cycle.run()) {
+                    is TrackingCycleResult.Completed -> {
+                        retryNeeded = result.sync !is SyncCycleResult.Complete
+                        status.update {
+                            it.copy(
+                                lastCycle = System.currentTimeMillis(),
+                                lastLocation = result.location.javaClass.simpleName,
+                                lastSync = result.sync.javaClass.simpleName,
+                            )
+                        }
+                        diagnostics.snapshot(
+                            "CYCLE",
+                            "COMPLETED",
+                            "gps=${result.location.javaClass.simpleName} sync=${result.sync.javaClass.simpleName} " +
+                                "expired=${result.expiredCount} durationMs=${SystemClock.elapsedRealtime() - start}",
+                        )
+                        if (result.location == FreshLocationResult.LocationDisabled ||
+                            result.location == FreshLocationResult.PermissionDenied
+                        ) {
+                            DeferredSyncJob.schedule(this@TrackerService)
+                            stopSelf()
+                        }
+                    }
+                    is TrackingCycleResult.Failed -> {
+                        retryNeeded = true
+                        status.update {
+                            it.copy(lastCycle = System.currentTimeMillis(), lastSync = "Ошибка: ${result.stage}")
+                        }
+                        diagnostics.snapshot(
+                            "CYCLE", "FAILED", "stage=${result.stage} error=${result.cause.javaClass.simpleName}",
+                        )
+                        result.syncFailure?.let {
+                            diagnostics.snapshot("SYNC", "FAILED", "error=${it.javaClass.simpleName}")
+                        }
+                    }
+                }
+            } finally {
+                busy.set(false)
+                if (retryNeeded && recoveredDuringCycle.getAndSet(false)) {
+                    synchronizeQueuedLocations("NETWORK_RECOVERY")
+                }
+            }
+        }
+    }
+
+    @Suppress("TooGenericExceptionCaught")
+    private fun synchronizeQueuedLocations(source: String) {
+        if (!queueSyncInProgress.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val info = DeviceInfoProvider(this@TrackerService)
+                val coordinator =
+                    SyncCoordinator(
+                        TrackerDatabase.getInstance(this@TrackerService).locationQueueDao(),
+                        SyncClient(BuildConfig.TRACKER_V2_BASE_URL),
+                        onEvent = { event, detail ->
+                            diagnostics.snapshot("SYNC", event, "session=$session cycle=$source $detail")
+                        },
+                    )
+                val result =
+                    coordinator.sync(
+                        SyncDeviceState(
+                            DeviceIdProvider.getDeviceId(this@TrackerService),
+                            info.getDeviceName(),
+                            info.getBatteryLevel(),
+                        ),
+                    )
+                retryNeeded = result !is SyncCycleResult.Complete
+                diagnostics.snapshot("SYNC", "RECOVERY_RESULT", "source=$source result=${result.javaClass.simpleName}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                retryNeeded = true
+                diagnostics.snapshot("SYNC", "RECOVERY_FAILED", "source=$source error=${e.javaClass.simpleName}")
+            } finally {
+                queueSyncInProgress.set(false)
+            }
+        }
+    }
+
     override fun onDestroy() {
-        Log.d(TAG, "Service destroyed")
+        if (active === this) active = null
+        networkRegistration?.close()
         diagnostics.snapshot("SERVICE", "DESTROYED")
-        unregisterReceiver(powerReceiver)
-        connectivityManager.unregisterNetworkCallback(networkCallback)
-        locationTracker.close()
-        serviceScope.cancel()
+        scope.cancel()
         status.update { it.copy(running = false) }
         super.onDestroy()
     }
 
+    override fun onTimeout(
+        startId: Int,
+        fgsType: Int,
+    ) {
+        diagnostics.snapshot("SERVICE", "FOREGROUND_TIMEOUT", "type=$fgsType")
+        stopSelf()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startBackgroundWork() {
-        serviceScope.launch {
-            runCatching { TrackerApi.getHealth() }
-                .onSuccess { Log.d(TAG, "Server health: $it") }
-                .onFailure { Log.e(TAG, "Server health check failed", it) }
-        }
-
-        startCommandPolling()
-        startHeartbeatLoop()
-    }
-
-    private suspend fun sendHeartbeat() {
-        val heartbeat = TrackerHeartbeat(
-            deviceId = deviceId,
-            name = deviceInfoProvider.getDeviceName(),
-            batteryLevel = deviceInfoProvider.getBatteryLevel(),
-            appVersion = deviceInfoProvider.getAppVersion()
-        )
-
-        val started = SystemClock.elapsedRealtime()
-        diagnostics.snapshot("HEARTBEAT", "HTTP_START")
-        try {
-            TrackerApi.sendHeartbeat(heartbeat)
-            diagnostics.snapshot("HEARTBEAT", "HTTP_SUCCESS", "durationMs=${SystemClock.elapsedRealtime() - started}")
-        } catch (e: CancellationException) {
-            diagnostics.snapshot("HEARTBEAT", "HTTP_CANCELLED", "durationMs=${SystemClock.elapsedRealtime() - started}")
-            throw e
-        } catch (e: Exception) {
-            diagnostics.snapshot("HEARTBEAT", "HTTP_FAILED", "durationMs=${SystemClock.elapsedRealtime() - started} error=${e.javaClass.simpleName}")
-            throw e
-        }
-        status.update { it.copy(lastHeartbeat = System.currentTimeMillis()) }
-
-        Log.d(
-            TAG,
-            "Heartbeat sent"
-        )
-    }
-
-    private fun createNotificationChannel() {
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Tracker Service",
-            NotificationManager.IMPORTANCE_LOW
-        )
-
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-    }
-
-    private fun setTrackingMode(mode: TrackingMode) {
-        if (mode == trackingMode) return
-        trackingMode = mode
-        status.update { it.copy(mode = mode) }
-        Log.d(TAG, "Tracking mode changed to: $mode")
-
-        applyTrackingMode(mode, locationTracker::stop, locationTracker::start)
-    }
-
-    @Suppress("TooGenericExceptionCaught")
-    private fun startCommandPolling() {
-        if (commandPollingStarted) {
-            return
-        }
-        commandPollingStarted = true
-
-        serviceScope.launch {
-            while (isActive) {
-                val started = SystemClock.elapsedRealtime()
-                diagnostics.snapshot("COMMAND", "POLL_START")
-                try {
-                    val command = TrackerApi.getCommand(deviceId)
-                    diagnostics.snapshot("COMMAND", "POLL_SUCCESS", "durationMs=${SystemClock.elapsedRealtime() - started} hasCommand=${command != null}")
-                    Log.d(TAG, "Command poll completed: id=${command?.id} durationMs=${SystemClock.elapsedRealtime() - started}")
-
-                    if (command == null) {
-                        Log.d(TAG, "No pending command")
-                    } else {
-                        Log.d(TAG, "Command received: id=${command.id} type=${command.type} createdAt=${command.createdAt} deliveredAt=${command.deliveredAt}")
-                        applyServerCommand(command)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    diagnostics.snapshot("COMMAND", "POLL_FAILED", "durationMs=${SystemClock.elapsedRealtime() - started} error=${e.javaClass.simpleName}")
-                    Log.e(TAG, "Command cycle failed: elapsedMs=${SystemClock.elapsedRealtime() - started}", e)
-                }
-
-                val waitingAt = SystemClock.elapsedRealtime()
-                delay(COMMAND_POLL_INTERVAL_MILLIS)
-                val actualWait = SystemClock.elapsedRealtime() - waitingAt
-                if (actualWait > COMMAND_POLL_INTERVAL_MILLIS + 5_000L) {
-                    diagnostics.snapshot("COMMAND", "WAKEUP_DELAYED", "expectedMs=$COMMAND_POLL_INTERVAL_MILLIS actualMs=$actualWait")
-                }
-            }
-        }
-    }
-
-    private suspend fun applyServerCommand(command: TrackerCommand) {
-        if (!commandProcessor.process(command)) {
-            Log.e(TAG, "Unknown server command type: ${command.type}")
-            return
-        }
-
-    }
-
-    private fun startHeartbeatLoop() {
-        if (heartbeatStarted) {
-            return
-        }
-        heartbeatStarted = true
-
-        val networkRecovery = AndroidNetworkRecoverySource(connectivityManager)
-        serviceScope.launchHeartbeatLoop(
-            nowMillis = SystemClock::elapsedRealtime,
-            sendHeartbeat = { sendHeartbeat() },
-            onFailure = { Log.e(TAG, "Heartbeat failed", it) },
-            onAttempt = { recovering, _ -> diagnostics.snapshot("HEARTBEAT", "LOOP_ATTEMPT", "recovering=$recovering") },
-            onWaitCompleted = { planned, actual ->
-                if (actual > planned + 5_000L) diagnostics.snapshot("HEARTBEAT", "WAKEUP_DELAYED", "expectedMs=$planned actualMs=$actual")
-            },
-            networkRecovery = networkRecovery,
-            onRecoveryChanged = { recovering ->
-                Log.i(TAG, if (recovering) "Heartbeat recovery started" else "Heartbeat connection restored")
-            }
-        )
-        serviceScope.launchHeartbeatLoop(
-            nowMillis = SystemClock::elapsedRealtime,
-            sendHeartbeat = { locationRepository.retryPending() },
-            onFailure = { Log.e(TAG, "Pending location retry failed", it) },
-            networkRecovery = networkRecovery
-        )
-    }
-
     companion object {
+        @Volatile private var active: TrackerService? = null
+        private val session = TrackerSession.id
+
+        @Volatile internal var testCycleFactory: ((TrackerService) -> TrackingCycle)? = null
         private val status = MutableStateFlow(TrackerStatus())
         internal val serviceStatus = status.asStateFlow()
-        private const val TAG = "TrackerService"
         private const val CHANNEL_ID = "tracker_service_channel"
-        private const val NOTIFICATION_ID = 1
-        private const val COMMAND_POLL_INTERVAL_MILLIS = 30_000L
+        internal const val ACTION_REFRESH_FOREGROUND = "com.stambulo.tracker.REFRESH_FOREGROUND"
+
+        internal fun deliverAlarm(
+            due: Long,
+            received: Long = SystemClock.elapsedRealtime(),
+        ): Boolean {
+            val service = active ?: return false
+            service.requestCycle(due, "ALARM", received)
+            return true
+        }
+
+        internal fun isRunning(): Boolean = active != null
     }
 }

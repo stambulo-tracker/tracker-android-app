@@ -1,0 +1,5 @@
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.layout.buildDirectory.set(project.rootProject.layout.projectDirectory.dir('.gradle/stage12-build'))
+    }
+}

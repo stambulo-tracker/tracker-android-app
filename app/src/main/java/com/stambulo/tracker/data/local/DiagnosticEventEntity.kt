@@ -10,5 +10,5 @@ data class DiagnosticEventEntity(
     val elapsedRealtime: Long,
     val category: String,
     val event: String,
-    val details: String
+    val details: String,
 )

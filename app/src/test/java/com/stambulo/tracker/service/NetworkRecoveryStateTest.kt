@@ -5,7 +5,7 @@ import org.junit.Test
 
 class NetworkRecoveryStateTest {
     @Test
-    fun `initial usable network and duplicate callbacks do not trigger extra heartbeat`() {
+    fun `initial usable network and duplicate callbacks do not trigger recovery`() {
         var recoveries = 0
         val state = NetworkRecoveryState(1, true) { recoveries++ }
         state.available(1)
