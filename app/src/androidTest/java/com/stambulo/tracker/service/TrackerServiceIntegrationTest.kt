@@ -1,108 +1,69 @@
 package com.stambulo.tracker.service
 
-import android.app.PendingIntent
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import android.Manifest
 import com.stambulo.tracker.MainActivity
-import com.stambulo.tracker.location.FreshLocationResult
+import com.stambulo.tracker.location.LocationFix
 import org.junit.After
-import org.junit.Assert.*
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class TrackerServiceIntegrationTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
 
-    @After fun clean() {
+    @After
+    fun clean() {
+        TrackingPreferences(context).setEnabled(false)
         context.stopService(Intent(context, TrackerService::class.java))
-        TrackingAlarm(context).cancel()
-        context.getSharedPreferences("v2_scheduler", Context.MODE_PRIVATE).edit().clear().commit()
+        DeferredSyncJob.cancel(context)
         TrackerService.testCycleFactory = null
+        TrackerService.testLocationSubscription = null
     }
 
-    @Test fun immediateCycleAlarmAndStoppedProcess() {
-        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_FINE_LOCATION)
-        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_COARSE_LOCATION)
-        val cycles = AtomicInteger()
-        val initial = CountDownLatch(1)
-        val second = CountDownLatch(1)
+    @Test
+    fun subscriptionStartsCycleAndClosesWhenServiceStops() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_FINE_LOCATION)
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_COARSE_LOCATION)
+        val subscribed = CountDownLatch(1)
+        val syncCompleted = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        lateinit var emit: (LocationFix) -> Unit
+        TrackerService.testLocationSubscription = { onFix, _ ->
+            emit = onFix
+            subscribed.countDown()
+            AutoCloseable { closed.countDown() }
+        }
         TrackerService.testCycleFactory = {
             TrackingCycle(
-                { SyncDeviceState("test", "test", 80) },
-                { if (cycles.incrementAndGet() == 1) initial.countDown() else second.countDown(); FreshLocationResult.Timeout },
-                {}, { SyncCycleResult.Complete }, { 0 }
+                deviceState = { SyncDeviceState("test", "test", 80) },
+                persist = {},
+                synchronize = {
+                    syncCompleted.countDown()
+                    SyncCycleResult.Complete
+                },
+                cleanup = { 0 },
             )
         }
-        ActivityScenario.launch(MainActivity::class.java).use {
-            assertTrue(initial.await(15, TimeUnit.SECONDS))
-            val deadline = System.currentTimeMillis() + 15_000
-            while (TrackerService.serviceStatus.value.lastCycle == null && System.currentTimeMillis() < deadline) Thread.sleep(25)
-            assertNotNull(TrackerService.serviceStatus.value.lastCycle)
-            val pending = PendingIntent.getBroadcast(context, 0, Intent(context, TrackingAlarmReceiver::class.java),
-                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
-            assertNotNull(pending)
-            assertTrue(TrackerService.serviceStatus.value.running)
-            assertTrue(TrackerService.deliverAlarm(android.os.SystemClock.elapsedRealtime()))
-            assertTrue(second.await(15, TimeUnit.SECONDS))
+        TrackingPreferences(context).setEnabled(true)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            assertTrue(subscribed.await(15, TimeUnit.SECONDS))
+            scenario.onActivity {
+                emit(LocationFix(47.0, 27.9, 10f, System.currentTimeMillis(), SystemClock.elapsedRealtimeNanos()))
+            }
+            assertTrue(syncCompleted.await(15, TimeUnit.SECONDS))
             context.stopService(Intent(context, TrackerService::class.java))
-            val stoppedBy = System.currentTimeMillis() + 15_000
-            while (TrackerService.serviceStatus.value.running && System.currentTimeMillis() < stoppedBy) Thread.sleep(25)
-            assertFalse(TrackerService.serviceStatus.value.running)
-            assertFalse(TrackerService.deliverAlarm(android.os.SystemClock.elapsedRealtime()))
+            assertTrue(closed.await(15, TimeUnit.SECONDS))
         }
-    }
-
-    @Test fun bootRecoveryLogicRestoresAlarmWithoutStartingService() {
-        val alarm = TrackingAlarm(context)
-        alarm.enable(); alarm.cancel()
-        assertTrue(restoreScheduleAfterBoot(context))
-        val pending = PendingIntent.getBroadcast(context, 0, Intent(context, TrackingAlarmReceiver::class.java),
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
-        assertNotNull(pending)
-        assertFalse(TrackerService.serviceStatus.value.running)
-    }
-
-    @Test fun schedulingCanBeCancelledAndRearmed() {
-        val alarm = TrackingAlarm(context)
-        alarm.enable(); alarm.initialize()
-        fun pending() = PendingIntent.getBroadcast(context, 0, Intent(context, TrackingAlarmReceiver::class.java),
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
-        assertTrue(alarm.isEnabled()); assertNotNull(pending())
-        alarm.cancel(); assertNull(pending())
-        alarm.initialize(); assertNotNull(pending())
-        assertEquals(600_000L, TrackingAlarm.INTERVAL_MILLIS)
-    }
-
-    @Test fun earlyAndRepeatedAlarmSignalsAreRejectedBeforeOneAcceptance() {
-        val alarm = TrackingAlarm(context)
-        context.getSharedPreferences("v2_scheduler", Context.MODE_PRIVATE)
-            .edit().putLong("next_due", 600_000L).commit()
-
-        val early = alarm.handleSignal(plannedDue = 600_000L, actualAlarmReceivedAt = 570_000L)
-        assertFalse(early.accepted)
-        assertEquals("early", early.reason)
-        assertEquals(600_000L, early.nextDue)
-
-        val repeatedEarly = alarm.handleSignal(plannedDue = 600_000L, actualAlarmReceivedAt = 590_000L)
-        assertFalse(repeatedEarly.accepted)
-        assertEquals(600_000L, repeatedEarly.nextDue)
-
-        val accepted = alarm.handleSignal(plannedDue = 600_000L, actualAlarmReceivedAt = 600_000L)
-        assertTrue(accepted.accepted)
-        assertEquals(1_200_000L, accepted.nextDue)
-
-        val duplicate = alarm.handleSignal(plannedDue = 600_000L, actualAlarmReceivedAt = 900_000L)
-        assertFalse(duplicate.accepted)
-        assertEquals("stale_or_duplicate", duplicate.reason)
-        assertEquals(1_200_000L, duplicate.nextDue)
     }
 }

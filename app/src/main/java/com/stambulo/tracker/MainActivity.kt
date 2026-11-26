@@ -30,7 +30,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import com.stambulo.tracker.service.DeferredSyncJob
 import com.stambulo.tracker.service.TrackerService
-import com.stambulo.tracker.service.TrackingAlarm
+import com.stambulo.tracker.service.TrackingPreferences
 import com.stambulo.tracker.ui.theme.TrackerTheme
 import java.text.DateFormat
 import java.util.Date
@@ -40,8 +40,7 @@ class MainActivity : ComponentActivity() {
     private var locationEnabled by mutableStateOf(false)
     private var notificationsGranted by mutableStateOf(true)
     private var backgroundGranted by mutableStateOf(false)
-    private var exactAllowed by mutableStateOf(false)
-    private var preferExact by mutableStateOf(true)
+    private val tracking by lazy { TrackingPreferences(this) }
     private val permissions =
         arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
     private val permissionLauncher =
@@ -69,7 +68,14 @@ class MainActivity : ComponentActivity() {
                         Text("Координата: ${status.lastLocation}")
                         Text("Синхронизация: ${status.lastSync}")
                         PermissionControls()
-                        AlarmControls()
+                        if (status.running) {
+                            Button(onClick = ::stopTracking) { Text("Остановить отслеживание") }
+                        } else {
+                            Button(
+                                onClick = ::startTracking,
+                                enabled = permissionGranted && locationEnabled,
+                            ) { Text("Начать отслеживание") }
+                        }
                     }
                 }
             }
@@ -110,23 +116,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Composable
-    private fun AlarmControls() {
-        Text(if (preferExact && exactAllowed) "Планирование: точный alarm" else "Планирование: неточный alarm")
-        Button(onClick = {
-            val alarm = TrackingAlarm(this@MainActivity)
-            preferExact = !preferExact
-            alarm.setPreferExact(preferExact)
-            alarm.reschedule()
-        }) { Text(if (preferExact) "Использовать неточный alarm" else "Использовать точный alarm") }
-        if (preferExact && !exactAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            Text("Для точных пробуждений требуется специальный доступ. Без него используется неточный alarm.")
-            Button(onClick = {
-                startActivity(
-                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, "package:$packageName".toUri()),
-                )
-            }) { Text("Разрешить точные alarm") }
-        }
+    private fun startTracking() {
+        if (!permissionGranted || !locationEnabled) return
+        tracking.setEnabled(true)
+        startForegroundService(Intent(this, TrackerService::class.java))
+    }
+
+    private fun stopTracking() {
+        tracking.setEnabled(false)
+        DeferredSyncJob.cancel(this)
+        stopService(Intent(this, TrackerService::class.java))
     }
 
     override fun onResume() {
@@ -143,22 +142,14 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
         locationEnabled = getSystemService(LocationManager::class.java).isLocationEnabled
-        val alarm = TrackingAlarm(this)
-        exactAllowed = alarm.canUseExact()
-        preferExact = alarm.preferExact()
-        alarm.enable()
-        alarm.reschedule()
-        DeferredSyncJob.schedule(this)
         notificationsGranted =
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
-        if (permissionGranted && locationEnabled && !TrackerService.serviceStatus.value.running) {
-            startForegroundService(Intent(this, TrackerService::class.java))
-        } else if ((!permissionGranted || !locationEnabled) && TrackerService.serviceStatus.value.running) {
+        if (permissionGranted && locationEnabled && tracking.isEnabled() && !TrackerService.isRunning()) {
+            startTracking()
+        } else if ((!permissionGranted || !locationEnabled) && TrackerService.isRunning()) {
             stopService(Intent(this, TrackerService::class.java))
-        } else if (permissionGranted && locationEnabled && !TrackerService.serviceStatus.value.locationService) {
-            startService(Intent(this, TrackerService::class.java).setAction(TrackerService.ACTION_REFRESH_FOREGROUND))
         }
     }
 }

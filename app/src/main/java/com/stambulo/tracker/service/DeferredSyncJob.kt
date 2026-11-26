@@ -28,8 +28,8 @@ class DeferredSyncJob : JobService() {
             CoroutineScope(Dispatchers.IO).launch {
                 var retry = false
                 try {
-                    val alarmEnabled = TrackingAlarm(this@DeferredSyncJob).isEnabled()
-                    if (alarmEnabled && !TrackerService.isRunning()) {
+                    val trackingEnabled = TrackingPreferences(this@DeferredSyncJob).isEnabled()
+                    if (trackingEnabled && !TrackerService.isRunning()) {
                         val info = DeviceInfoProvider(this@DeferredSyncJob)
                         val dao = TrackerDatabase.getInstance(this@DeferredSyncJob).locationQueueDao()
                         val session = UUID.randomUUID().toString()
@@ -81,6 +81,10 @@ class DeferredSyncJob : JobService() {
     companion object {
         private const val JOB_ID = 8791
         private const val SYNC_INTERVAL_MILLIS = 15 * 60_000L
+
+        fun cancel(context: android.content.Context) {
+            context.getSystemService(JobScheduler::class.java).cancel(JOB_ID)
+        }
 
         fun schedule(context: android.content.Context) {
             val job =

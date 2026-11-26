@@ -35,7 +35,7 @@ sealed interface TrackingCycleResult {
 /** Runs only when invoked. The process-wide lock covers all instances of this cycle. */
 class TrackingCycle(
     private val deviceState: () -> SyncDeviceState,
-    private val location: suspend () -> FreshLocationResult,
+    private val location: (suspend () -> FreshLocationResult)? = null,
     private val persist: suspend (QueuedLocation) -> Unit,
     private val synchronize: suspend (SyncDeviceState) -> SyncCycleResult,
     private val cleanup: suspend () -> Int,
@@ -43,7 +43,7 @@ class TrackingCycle(
 ) {
     // Keep the ordered cycle and its failure precedence together at this exception boundary.
     @Suppress("TooGenericExceptionCaught", "LongMethod")
-    suspend fun run(): TrackingCycleResult =
+    suspend fun run(update: FreshLocationResult.Success? = null): TrackingCycleResult =
         cycleLock.withLock {
             var stage = TrackingCycleStage.DEVICE_STATE
             var locationResult: FreshLocationResult? = null
@@ -54,7 +54,7 @@ class TrackingCycle(
                 currentCoroutineContext().ensureActive()
                 val state = deviceState()
                 stage = TrackingCycleStage.LOCATION
-                val measurement = location()
+                val measurement = update ?: checkNotNull(location).invoke()
                 locationResult = measurement
                 currentCoroutineContext().ensureActive()
                 if (measurement is FreshLocationResult.Success) {
