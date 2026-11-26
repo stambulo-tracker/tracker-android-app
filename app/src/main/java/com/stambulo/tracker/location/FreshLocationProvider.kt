@@ -79,7 +79,7 @@ class FreshLocationProvider(
             } else {
                 FreshLocationResult.LocationDisabled
             }
-        } else if (!isFresh(fix, started, elapsedRealtimeNanos()) || !hasValidCoordinates(fix)) {
+        } else if (!isFresh(fix, started, elapsedRealtimeNanos()) || !fix.hasValidCoordinates()) {
             FreshLocationResult.StaleOrInvalid
         } else {
             FreshLocationResult.Success(fix)
@@ -89,17 +89,12 @@ class FreshLocationProvider(
     private fun isFresh(fix: LocationFix, started: Long, finished: Long): Boolean =
         fix.elapsedRealtimeNanos > 0 && fix.elapsedRealtimeNanos in started..finished && fix.measuredAtMillis > 0
 
-    private fun hasValidCoordinates(fix: LocationFix): Boolean =
-        fix.latitude.isFinite() && fix.latitude in -MAX_LATITUDE..MAX_LATITUDE &&
-            fix.longitude.isFinite() && fix.longitude in -MAX_LONGITUDE..MAX_LONGITUDE &&
-            (fix.accuracy == null || (fix.accuracy.isFinite() && fix.accuracy >= 0))
-
     private data class Received(
         val fix: LocationFix?,
     )
-
-    private companion object {
-        const val MAX_LATITUDE = 90.0
-        const val MAX_LONGITUDE = 180.0
-    }
 }
+
+internal fun LocationFix.hasValidCoordinates(): Boolean =
+    latitude.isFinite() && latitude in -90.0..90.0 &&
+        longitude.isFinite() && longitude in -180.0..180.0 &&
+        (accuracy == null || (accuracy.isFinite() && accuracy >= 0))

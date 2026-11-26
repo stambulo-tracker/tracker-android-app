@@ -3,6 +3,7 @@ package com.stambulo.tracker.service
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -21,13 +22,16 @@ import com.stambulo.tracker.device.DeviceIdProvider
 import com.stambulo.tracker.device.DeviceInfoProvider
 import com.stambulo.tracker.diagnostics.TrackerDiagnostics
 import com.stambulo.tracker.location.FreshLocationResult
-import com.stambulo.tracker.location.createFreshLocationProvider
+import com.stambulo.tracker.location.FusedLocationUpdates
+import com.stambulo.tracker.location.LocationFix
+import com.stambulo.tracker.location.hasValidCoordinates
 import com.stambulo.tracker.network.SyncClient
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -35,9 +39,10 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal typealias LocationSubscription = ((LocationFix) -> Unit, (Exception) -> Unit) -> AutoCloseable
+
 internal data class TrackerStatus(
     val running: Boolean = false,
-    val locationService: Boolean = false,
     val lastCycle: Long? = null,
     val lastLocation: String = "Пока нет данных",
     val lastSync: String = "Пока нет данных",
@@ -46,7 +51,10 @@ internal data class TrackerStatus(
 class TrackerService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val diagnostics by lazy { TrackerDiagnostics(this, scope) }
-    private val alarm by lazy { TrackingAlarm(this) }
+    private val locations = Channel<LocationFix>(Channel.BUFFERED)
+    private var locationRegistration: AutoCloseable? = null
+    private var trackingStarted = false
+    private var lastFixNanos = 0L
     private val busy = AtomicBoolean(false)
     private val queueSyncInProgress = AtomicBoolean(false)
     private val recoveredDuringCycle = AtomicBoolean(false)
@@ -59,7 +67,6 @@ class TrackerService : Service() {
 
     private fun createCycle(): TrackingCycle {
         val dao = TrackerDatabase.getInstance(this).locationQueueDao()
-        val gps = createFreshLocationProvider(this)
         val info = DeviceInfoProvider(this)
         val coordinator =
             SyncCoordinator(dao, SyncClient(BuildConfig.TRACKER_V2_BASE_URL), onEvent = { event, detail ->
@@ -68,18 +75,6 @@ class TrackerService : Service() {
         return TrackingCycle(
             deviceState = {
                 SyncDeviceState(DeviceIdProvider.getDeviceId(this), info.getDeviceName(), info.getBatteryLevel())
-            },
-            location = {
-                val start = SystemClock.elapsedRealtime()
-                diagnostics.snapshot("GPS", "START", "session=$session cycle=$currentCycle")
-                val result = gps.get()
-                diagnostics.snapshot(
-                    "GPS",
-                    "RESULT",
-                    "session=$session cycle=$currentCycle result=${result.javaClass.simpleName} " +
-                        "durationMs=${SystemClock.elapsedRealtime() - start}",
-                )
-                result
             },
             persist = {
                 dao.insert(it)
@@ -112,16 +107,35 @@ class TrackerService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "Tracker Service", NotificationManager.IMPORTANCE_LOW),
         )
-        alarm.enable()
-        alarm.reschedule()
+    }
+
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int,
+    ): Int {
+        if (intent?.action == ACTION_STOP) {
+            TrackingPreferences(this).setEnabled(false)
+            DeferredSyncJob.cancel(this)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!TrackingPreferences(this).isEnabled()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!trackingStarted) startTracking()
+        return if (trackingStarted) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun startTracking() {
         DeferredSyncJob.schedule(this)
         if (!startTypedForeground()) {
-            DeferredSyncJob.schedule(this)
             showResumeNotification(this)
             stopSelf()
             return
         }
-        active = this
+        trackingStarted = true
         status.update { it.copy(running = true) }
         diagnostics.snapshot("SERVICE", "STARTED")
         networkRegistration =
@@ -132,16 +146,30 @@ class TrackerService : Service() {
                     if (!busy.get()) synchronizeQueuedLocations("NETWORK_RECOVERY")
                 }
             }
-        requestCycle(SystemClock.elapsedRealtime(), "START")
+        scope.launch {
+            for (fix in locations) processLocation(fix)
+        }
+        val subscribe = testLocationSubscription ?: FusedLocationUpdates(this)::subscribe
+        locationRegistration = subscribe(::onLocation, ::onLocationSubscriptionFailure)
     }
 
-    override fun onStartCommand(
-        intent: Intent?,
-        flags: Int,
-        startId: Int,
-    ): Int {
-        if (intent?.action == ACTION_REFRESH_FOREGROUND && !startTypedForeground()) stopSelf()
-        return START_STICKY
+    private fun onLocation(fix: LocationFix) {
+        if (!trackingStarted || fix.elapsedRealtimeNanos <= lastFixNanos || fix.measuredAtMillis <= 0 ||
+            !fix.hasValidCoordinates()
+        ) return
+        if (locations.trySend(fix).isSuccess) {
+            lastFixNanos = fix.elapsedRealtimeNanos
+        } else {
+            diagnostics.snapshot("GPS", "UPDATE_DROPPED", "reason=queue_full")
+        }
+    }
+
+    private fun onLocationSubscriptionFailure(error: Exception) {
+        if (!trackingStarted) return
+        recordFailure(error.javaClass.simpleName)
+        status.update { it.copy(lastLocation = "Не удалось подписаться на геолокацию") }
+        showResumeNotification(this)
+        stopSelf()
     }
 
     private fun startTypedForeground(): Boolean {
@@ -155,6 +183,16 @@ class TrackerService : Service() {
                 .setContentTitle("Tracker")
                 .setContentText("Отслеживание включено")
                 .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .addAction(
+                    R.drawable.ic_launcher_foreground,
+                    "Остановить",
+                    PendingIntent.getService(
+                        this,
+                        0,
+                        Intent(this, TrackerService::class.java).setAction(ACTION_STOP),
+                        PendingIntent.FLAG_IMMUTABLE,
+                    ),
+                )
                 .setOngoing(true)
                 .build()
         if (!locationEnabled) {
@@ -163,7 +201,6 @@ class TrackerService : Service() {
         }
         return try {
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-            status.update { it.copy(locationService = true) }
             true
         } catch (e: SecurityException) {
             recordFailure(e.javaClass.simpleName)
@@ -197,69 +234,51 @@ class TrackerService : Service() {
         }
     }
 
-    @Suppress("LongMethod")
-    private fun requestCycle(
-        due: Long,
-        source: String,
-        received: Long = SystemClock.elapsedRealtime(),
-    ) {
-        if (!busy.compareAndSet(false, true)) {
-            diagnostics.snapshot("CYCLE", "BUSY", "source=$source")
-            return
-        }
+    private suspend fun processLocation(fix: LocationFix) {
+        busy.set(true)
         recoveredDuringCycle.set(false)
         currentCycle = UUID.randomUUID().toString()
-        scope.launch {
-            val start = SystemClock.elapsedRealtime()
-            diagnostics.snapshot(
-                "CYCLE",
-                "START",
-                "session=$session cycle=$currentCycle source=$source due=$due received=$received delayMs=${(received - due).coerceAtLeast(
-                    0,
-                )} start=$start",
-            )
-            try {
-                when (val result = cycle.run()) {
-                    is TrackingCycleResult.Completed -> {
-                        retryNeeded = result.sync !is SyncCycleResult.Complete
-                        status.update {
-                            it.copy(
-                                lastCycle = System.currentTimeMillis(),
-                                lastLocation = result.location.javaClass.simpleName,
-                                lastSync = result.sync.javaClass.simpleName,
-                            )
-                        }
-                        diagnostics.snapshot(
-                            "CYCLE",
-                            "COMPLETED",
-                            "gps=${result.location.javaClass.simpleName} sync=${result.sync.javaClass.simpleName} " +
-                                "expired=${result.expiredCount} durationMs=${SystemClock.elapsedRealtime() - start}",
+        val start = SystemClock.elapsedRealtime()
+        diagnostics.snapshot(
+            "CYCLE",
+            "START",
+            "session=$session cycle=$currentCycle source=LOCATION_UPDATE measuredAtMillis=${fix.measuredAtMillis}",
+        )
+        try {
+            when (val result = cycle.run(FreshLocationResult.Success(fix))) {
+                is TrackingCycleResult.Completed -> {
+                    retryNeeded = result.sync !is SyncCycleResult.Complete
+                    status.update {
+                        it.copy(
+                            lastCycle = System.currentTimeMillis(),
+                            lastLocation = result.location.javaClass.simpleName,
+                            lastSync = result.sync.javaClass.simpleName,
                         )
-                        if (result.location == FreshLocationResult.LocationDisabled ||
-                            result.location == FreshLocationResult.PermissionDenied
-                        ) {
-                            DeferredSyncJob.schedule(this@TrackerService)
-                            stopSelf()
-                        }
                     }
-                    is TrackingCycleResult.Failed -> {
-                        retryNeeded = true
-                        status.update {
-                            it.copy(lastCycle = System.currentTimeMillis(), lastSync = "Ошибка: ${result.stage}")
-                        }
-                        diagnostics.snapshot(
-                            "CYCLE", "FAILED", "stage=${result.stage} error=${result.cause.javaClass.simpleName}",
-                        )
-                        result.syncFailure?.let {
-                            diagnostics.snapshot("SYNC", "FAILED", "error=${it.javaClass.simpleName}")
-                        }
+                    diagnostics.snapshot(
+                        "CYCLE",
+                        "COMPLETED",
+                        "gps=${result.location.javaClass.simpleName} sync=${result.sync.javaClass.simpleName} " +
+                            "expired=${result.expiredCount} durationMs=${SystemClock.elapsedRealtime() - start}",
+                    )
+                }
+                is TrackingCycleResult.Failed -> {
+                    retryNeeded = true
+                    status.update {
+                        it.copy(lastCycle = System.currentTimeMillis(), lastSync = "Ошибка: ${result.stage}")
+                    }
+                    diagnostics.snapshot(
+                        "CYCLE", "FAILED", "stage=${result.stage} error=${result.cause.javaClass.simpleName}",
+                    )
+                    result.syncFailure?.let {
+                        diagnostics.snapshot("SYNC", "FAILED", "error=${it.javaClass.simpleName}")
                     }
                 }
-            } finally {
-                busy.set(false)
-                if (retryNeeded && recoveredDuringCycle.getAndSet(false)) {
-                    synchronizeQueuedLocations("NETWORK_RECOVERY")
-                }
+            }
+        } finally {
+            busy.set(false)
+            if (retryNeeded && recoveredDuringCycle.getAndSet(false)) {
+                synchronizeQueuedLocations("NETWORK_RECOVERY")
             }
         }
     }
@@ -300,7 +319,9 @@ class TrackerService : Service() {
     }
 
     override fun onDestroy() {
-        if (active === this) active = null
+        trackingStarted = false
+        locationRegistration?.close()
+        locations.cancel()
         networkRegistration?.close()
         diagnostics.snapshot("SERVICE", "DESTROYED")
         scope.cancel()
@@ -319,24 +340,15 @@ class TrackerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        @Volatile private var active: TrackerService? = null
         private val session = TrackerSession.id
 
         @Volatile internal var testCycleFactory: ((TrackerService) -> TrackingCycle)? = null
+        @Volatile internal var testLocationSubscription: LocationSubscription? = null
         private val status = MutableStateFlow(TrackerStatus())
         internal val serviceStatus = status.asStateFlow()
         private const val CHANNEL_ID = "tracker_service_channel"
-        internal const val ACTION_REFRESH_FOREGROUND = "com.stambulo.tracker.REFRESH_FOREGROUND"
+        private const val ACTION_STOP = "com.stambulo.tracker.STOP"
 
-        internal fun deliverAlarm(
-            due: Long,
-            received: Long = SystemClock.elapsedRealtime(),
-        ): Boolean {
-            val service = active ?: return false
-            service.requestCycle(due, "ALARM", received)
-            return true
-        }
-
-        internal fun isRunning(): Boolean = active != null
+        internal fun isRunning(): Boolean = status.value.running
     }
 }
