@@ -39,9 +39,17 @@ class SyncCoordinator(
     private val elapsedMillis: () -> Long = SystemClock::elapsedRealtime,
     private val onEvent: (String, String) -> Unit = { _, _ -> },
 ) {
+    suspend fun sync(state: SyncDeviceState): SyncCycleResult = sync(state, sendWhenEmpty = true)
+
+    internal suspend fun syncPending(state: SyncDeviceState): SyncCycleResult =
+        sync(state, sendWhenEmpty = false)
+
     // Keep the bounded pagination and its cursor together; encoding failures may contain sensitive data.
     @Suppress("SwallowedException", "TooGenericExceptionCaught", "CyclomaticComplexMethod", "LongMethod")
-    suspend fun sync(state: SyncDeviceState): SyncCycleResult =
+    private suspend fun sync(
+        state: SyncDeviceState,
+        sendWhenEmpty: Boolean,
+    ): SyncCycleResult =
         processLock.withLock {
             val now = nowMillis()
             val nowMicros = Math.multiplyExact(now, MICROS_PER_MILLI)
@@ -65,7 +73,7 @@ class SyncCoordinator(
                     cutoff, cursor?.measuredAtMicros, cursor?.id, upper.measuredAtMicros, upper.id,
                     LocationQueueDao.MAX_BATCH,
                 )
-                if (queued.isEmpty() && sent) {
+                if (queued.isEmpty() && (sent || !sendWhenEmpty)) {
                     return@withLock when {
                         cleanupFailure != null -> SyncCycleResult.LocalFailure(cleanupFailure)
                         deferred -> SyncCycleResult.Deferred
@@ -121,7 +129,8 @@ class SyncCoordinator(
         val batchId = UUID.randomUUID().toString()
         onEvent("HTTP_START", "batch=$batchId count=${request.locations.size}")
         val outcome = client.sync(request)
-        onEvent("HTTP_END", "batch=$batchId outcome=${outcome.javaClass.simpleName}")
+        val status = if (outcome is SyncOutcome.HttpError) " status=${outcome.status}" else ""
+        onEvent("HTTP_END", "batch=$batchId outcome=${outcome.javaClass.simpleName}$status")
         if (outcome is SyncOutcome.Success) applyResult(outcome, batchId)
         return outcome
     }
