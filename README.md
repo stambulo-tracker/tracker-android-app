@@ -14,7 +14,7 @@ Tracker is the Android location-collection client in a personal tracking system.
 - Conditional recovery after device boot, subject to the user's tracking setting, granted permissions and Android background-execution restrictions.
 - Bounded local diagnostics and tracking status in the Compose UI.
 
-The current continuous location subscription requests balanced-power updates at a nominal ten-minute interval. Actual delivery is controlled by Android and location availability; this is not a guarantee of exact timing. Earlier adaptive tracking modes are not presented as implemented in this v2 revision.
+The current continuous location subscription requests balanced-power updates at a nominal ten-minute interval. Actual delivery is controlled by Android and location availability; this is not a guarantee of exact timing. Earlier adaptive tracking modes, standalone heartbeats and observer-driven commands are not part of the v2 implementation.
 
 ## System context
 
@@ -22,17 +22,17 @@ The current continuous location subscription requests balanced-power updates at 
 | --- | --- |
 | Tracker Android (this repository) | Captures, queues and uploads device location and state. |
 | Tracker Server | Receives and stores tracking data and exposes the v2 API. |
-| CareTrack | Observes devices and visualizes their status and last known position. |
+| CareTrack | Uses Tracker Server API v2 to display device status, the last known position on an embedded MapLibre map and paginated coordinate history. |
 
 ```mermaid
 flowchart LR
-    T[Tracker Android] -->|Device state and queued locations| S[Tracker Server]
+    T[Tracker Android] -->|Device state and queued locations| S[Tracker Server v2]
     S -->|Acknowledgements and rejection reasons| T
     C[CareTrack Android] -->|Device and location queries| S
-    S -->|Device status and location| C
+    S -->|Device status and paginated history| C
 ```
 
-The diagram describes the intended roles of the three components. The current CareTrack client uses an earlier API contract; complete three-component integration against v2 is still a work in progress.
+All three components now implement the v2 API contract. CareTrack retrieves device status and location history from the backend; it does not issue remote tracking-mode commands or control measurement frequency. Full three-component end-to-end verification and production-readiness work remain in progress.
 
 ## Architecture
 
@@ -47,7 +47,7 @@ flowchart TD
     TC --> SC[SyncCoordinator]
     DB <--> SC
     NET[Network recovery] --> FS
-    JOB[DeferredSyncJob] --> SC
+    JOB[DeferredSyncJob] -->|Tracking enabled and service not running| SC
     SC --> CLIENT[SyncClient / Ktor]
     CLIENT <-->|v2 sync requests and responses| API[Tracker Server]
     FS --> DIAG[Local diagnostics]
@@ -97,7 +97,13 @@ sequenceDiagram
 - Local pending measurements have a 30-day retention policy. This bounds local storage duration but is not a claim that every measurement will reach the server.
 - A process-level mutex coordinates synchronization between the foreground service and deferred job.
 
-Deferred recovery does not collect new locations. It attempts to recover pending synchronization work when Android schedules it and the required network constraint is met.
+### Background execution and recovery
+
+The foreground service processes eligible location updates, persists each measurement before synchronization, and can retry queued points on network recovery after a failed or deferred attempt. The client requests updates at a nominal ten-minute interval; actual callbacks may be delayed or unavailable under Android background-execution and manufacturer-specific power restrictions.
+
+`DeferredSyncJob` requests a network-constrained periodic job at a nominal 15-minute interval and does not collect new locations. In the current implementation on `main`, it attempts synchronization only while tracking is enabled and the foreground service is not running. Android may defer the job, so the interval is not a recovery deadline.
+
+A backend restart can occur without a connectivity change. With the current service active, queued data may therefore wait until another eligible location update or a recovery event triggers synchronization. Independent draining of pending locations while the service is running is proposed in [PR #11](https://github.com/stambulo-tracker/tracker-android-app/pull/11); it is not part of the current `main` implementation. The recovery behavior still requires physical-device verification, particularly with Xiaomi power management, the screen off and USB disconnected.
 
 ## Technology stack
 
@@ -173,7 +179,8 @@ Detekt is configured in the project but is not part of the current CI workflow. 
 - Authentication, device authorization and protected handling of location data.
 - A safe demonstration build that does not default to the existing deployment.
 - Fully repeatable cross-component integration tests against Tracker Server v2.
-- Broader device and Android-version verification for background execution and recovery.
+- Independent recovery of queued data when the foreground service remains active and the backend becomes available without a network change (open PR #11 at the time of writing).
+- Broader device and Android-version verification for background execution and recovery, including device-specific battery-management restrictions.
 - Sanitized screenshots and a demonstration using synthetic test locations.
 
 ## About
